@@ -54,6 +54,7 @@ enum Buzz : uint8_t {
   BUZZ_RAMP,       // accelerating     - navigation
   BUZZ_MODE_HOME,  // LONG-short       - switched to the primary goalie
   BUZZ_MODE_AWAY,  // short-LONG       - switched to the opposing goalie
+  BUZZ_ALERT,      // three insistent  - something broke (GoPro link lost)
 };
 
 void buzz(Buzz pattern);

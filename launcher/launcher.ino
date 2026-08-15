@@ -21,6 +21,7 @@
 #include <Preferences.h>
 #include "apps.h"
 #include "ui.h"
+#include "gopro.h"
 
 // --- Registry --------------------------------------------------------------
 // Order is the order they appear in the launcher. Shot counter first: it is
@@ -148,6 +149,12 @@ void loop() {
   M5.update();
   ui::buzzService();
   ui::flashService();
+
+  // GoPro keep-alive and auto-reconnect run here rather than inside an app,
+  // so the link survives switching apps and the shot counter never has to
+  // care about BLE plumbing.
+  gopro::service();
+  if (gopro::takeLinkLostEvent()) ui::buzz(ui::BUZZ_ALERT);
 
   if (g_active < 0) {
     // --- Launcher ---

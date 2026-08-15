@@ -34,6 +34,7 @@
 
 #include "apps.h"
 #include "ui.h"
+#include "gopro.h"
 #include <Preferences.h>
 
 namespace {
@@ -144,6 +145,16 @@ void addEvent(uint8_t type) {
   if (type == EV_SAVE) g_st.saves[g_team]++; else g_st.goals[g_team]++;
   logEvent(g_team, type);
   save();
+
+  // Mark the moment in the GoPro recording. Every shot gets a tag, so the
+  // video becomes navigable shot by shot rather than something to scrub.
+  //
+  // Ordering matters: the count is persisted BEFORE the tag is attempted. BLE
+  // is best-effort and must never be able to cost a count - if the write
+  // blocks, fails, or the camera is asleep, the number on screen is already
+  // safe in NVS.
+  if (gopro::isReady()) gopro::hilight();
+
   ui::buzz(type == EV_SAVE ? ui::BUZZ_TICK : ui::BUZZ_DOUBLE);
   ui::flash(type == EV_SAVE ? ui::COL_SAVE : ui::COL_GOAL);
   g_dirty = true;
@@ -250,6 +261,17 @@ void drawMain() {
            (unsigned)(sec / 60), (unsigned)(sec % 60));
   ui::bigNumber(clock, 68, g_running ? ui::COL_DIM : ui::COL_WARN, 1);
   if (!g_running) ui::text("PAUSED", 104, ui::COL_WARN, &fonts::Font2, 1);
+
+  // GoPro link state. Only shown once a link has existed, so a session with no
+  // camera stays uncluttered. Amber "GP.." means auto-reconnect is retrying -
+  // tags are being lost right now, which is worth seeing.
+  if (gopro::state() != gopro::OFF) {
+    const bool linked = gopro::isReady();
+    if (linked || gopro::autoReconnectEnabled()) {
+      ui::text(linked ? "GP" : "GP..", 132,
+               linked ? ui::COL_SAVE : ui::COL_WARN, &fonts::Font2, 1);
+    }
+  }
 
   // HOME is always the big number, in the same place, whichever mode is live.
   // A layout that moved when you flipped the device would make a glance

@@ -47,6 +47,19 @@ NimBLERemoteCharacteristic* g_chrSet   = nullptr;
 
 uint32_t g_lastKeepAlive = 0;
 
+// Auto-reconnect. Enabled only after a link has succeeded once, and cleared by
+// an explicit disconnect - otherwise "disconnect" would immediately undo itself.
+volatile bool g_autoReconnect = false;
+volatile bool g_linkLost      = false;
+uint32_t      g_lastAttempt   = 0;
+constexpr uint32_t RECONNECT_INTERVAL_MS = 20000;
+
+// Remembering the camera's address lets a reconnect skip the scan entirely:
+// a direct connect is a second or two instead of eight, and does not spend the
+// battery listening on all three advertising channels.
+bool          g_havePeerAddr = false;
+NimBLEAddress g_peerAddr;
+
 void setError(const char* msg) {
   snprintf(g_error, sizeof(g_error), "%s", msg);
 }
@@ -60,6 +73,7 @@ class ClientCB : public NimBLEClientCallbacks {
     if (g_state == READY) {
       snprintf(g_error, sizeof(g_error), "link dropped (%d)", reason);
       g_state = IDLE;
+      g_linkLost = true;   // consumed once by the launcher, becomes an alert buzz
     }
   }
 
@@ -89,11 +103,68 @@ void onNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
 // Scanning blocks for seconds at a time, so it runs off the UI task. Without
 // this the haptics and screen would freeze during every connect attempt.
 
+// Fast path: reconnect to a camera we have already bonded with, by address,
+// without scanning. Returns false to fall through to a full scan.
+bool reconnectDirect() {
+  if (!g_havePeerAddr) return false;
+  g_state = CONNECTING;
+  if (!g_client) {
+    g_client = NimBLEDevice::createClient();
+    g_client->setClientCallbacks(&g_clientCB, false);
+  }
+  g_client->setConnectTimeout(6000);
+  return g_client->connect(g_peerAddr);
+}
+
+// Shared tail: secure the link and resolve characteristics. Used by both the
+// direct reconnect and the full scan path, so the security step cannot be
+// accidentally skipped on one of them.
+bool secureAndDiscover() {
+  g_state = SECURING;
+  if (!g_client->secureConnection()) {
+    setError("pairing failed - forget bonds and retry");
+    g_client->disconnect();
+    return false;
+  }
+
+  NimBLERemoteService* svc = g_client->getService(SVC_CONTROL_QUERY);
+  if (!svc) {
+    setError("no FEA6 service");
+    g_client->disconnect();
+    return false;
+  }
+
+  g_chrCmd = svc->getCharacteristic(CHR_COMMAND);
+  g_chrSet = svc->getCharacteristic(CHR_SETTINGS);
+  NimBLERemoteCharacteristic* resp = svc->getCharacteristic(CHR_COMMAND_RESP);
+
+  if (!g_chrCmd) {
+    setError("no command characteristic");
+    g_client->disconnect();
+    return false;
+  }
+  if (resp) resp->subscribe(true, onNotify);
+
+  g_havePeerAddr = true;
+  g_peerAddr = g_client->getPeerAddress();
+  g_lastKeepAlive = millis();
+  g_autoReconnect = true;
+  g_state = READY;
+  return true;
+}
+
 void connectTask(void*) {
   g_taskBusy = true;
   g_error[0] = '\0';
-  g_peer[0]  = '\0';
 
+  // Try the cheap path first.
+  if (reconnectDirect() && secureAndDiscover()) {
+    g_taskBusy = false;
+    vTaskDelete(nullptr);
+    return;
+  }
+
+  g_peer[0] = '\0';
   g_state = SCANNING;
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setActiveScan(true);
@@ -146,42 +217,8 @@ void connectTask(void*) {
 
   // THE step that cannot be skipped. Without an encrypted link the camera
   // accepts writes and ignores them.
-  g_state = SECURING;
-  if (!g_client->secureConnection()) {
-    setError("pairing failed - forget bonds and retry");
-    g_client->disconnect();
-    g_state = FAILED;
-    g_taskBusy = false;
-    vTaskDelete(nullptr);
-    return;
-  }
+  if (!secureAndDiscover()) g_state = FAILED;
 
-  NimBLERemoteService* svc = g_client->getService(SVC_CONTROL_QUERY);
-  if (!svc) {
-    setError("no FEA6 service");
-    g_client->disconnect();
-    g_state = FAILED;
-    g_taskBusy = false;
-    vTaskDelete(nullptr);
-    return;
-  }
-
-  g_chrCmd = svc->getCharacteristic(CHR_COMMAND);
-  g_chrSet = svc->getCharacteristic(CHR_SETTINGS);
-  NimBLERemoteCharacteristic* resp = svc->getCharacteristic(CHR_COMMAND_RESP);
-
-  if (!g_chrCmd) {
-    setError("no command characteristic");
-    g_client->disconnect();
-    g_state = FAILED;
-    g_taskBusy = false;
-    vTaskDelete(nullptr);
-    return;
-  }
-  if (resp) resp->subscribe(true, onNotify);
-
-  g_lastKeepAlive = millis();
-  g_state = READY;
   g_taskBusy = false;
   vTaskDelete(nullptr);
 }
@@ -230,14 +267,27 @@ void connect() {
 }
 
 void disconnect() {
+  // An explicit disconnect must stick. Without clearing this, service() would
+  // reconnect within seconds and the button would appear not to work.
+  g_autoReconnect = false;
+  g_linkLost = false;
   if (g_client && g_client->isConnected()) g_client->disconnect();
   g_state = g_stackUp ? IDLE : OFF;
 }
 
 void forgetBonds() {
   disconnect();
+  g_havePeerAddr = false;
   NimBLEDevice::deleteAllBonds();
   setError("bonds cleared");
+}
+
+bool autoReconnectEnabled() { return g_autoReconnect; }
+
+bool takeLinkLostEvent() {
+  if (!g_linkLost) return false;
+  g_linkLost = false;
+  return true;
 }
 
 State state() { return g_state; }
@@ -266,10 +316,22 @@ bool shutter(bool on)   {
 }
 
 void service() {
-  if (g_state != READY) return;
-  if (millis() - g_lastKeepAlive < KEEPALIVE_INTERVAL_MS) return;
-  g_lastKeepAlive = millis();
-  write(g_chrSet, TLV_KEEPALIVE, sizeof(TLV_KEEPALIVE));
+  if (!g_stackUp || g_taskBusy) return;
+
+  if (g_state == READY) {
+    if (millis() - g_lastKeepAlive < KEEPALIVE_INTERVAL_MS) return;
+    g_lastKeepAlive = millis();
+    write(g_chrSet, TLV_KEEPALIVE, sizeof(TLV_KEEPALIVE));
+    return;
+  }
+
+  // Camera asleep, out of range, or the link glitched: keep trying, quietly.
+  // Counting must never wait on BLE, so this is entirely in the background.
+  if (!g_autoReconnect) return;
+  if (g_state != IDLE && g_state != FAILED) return;
+  if (millis() - g_lastAttempt < RECONNECT_INTERVAL_MS) return;
+  g_lastAttempt = millis();
+  xTaskCreate(connectTask, "gopro", 6144, nullptr, 4, nullptr);
 }
 
 }  // namespace gopro

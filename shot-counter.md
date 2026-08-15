@@ -1,7 +1,7 @@
 # Hockey Goalie Shot Counter — Design
 
-The application this repo exists for. This is a design document, not a record of working code —
-nothing here is built yet.
+The application this repo exists for. Design rationale plus the current state of the build; the
+code lives in `launcher/app_shotcounter.cpp`. See the roadmap at the bottom for what is real.
 
 ---
 
@@ -32,7 +32,7 @@ capacitive glass are unreliable. Buttons keep working.
 | Two physical buttons | **The counting interface.** Findable by feel, no visual confirmation needed. |
 | Capacitive touch | Available and worth using — but only for setup, review, correction and export. |
 | Vibration motor | Confirms a press landed without requiring a glance. Distinct patterns for save vs goal. |
-| 466 px round AMOLED | One huge central number, readable at a glance from arm's length. Black costs no power. Corners do not exist. |
+| 468 px round AMOLED | One huge central number, readable at a glance from arm's length. Black costs no power. Corners do not exist. |
 | No shutdown hook | The power button is PMIC-wired. Persist on every change or lose the session. |
 | 450 mAh battery | A 60-90 minute session is fine; a tournament day is not. Screen management is not optional. |
 | RTC + Wi-Fi AP | Timestamped sessions, exportable afterwards over a phone browser. |
@@ -42,9 +42,8 @@ capacitive glass are unreliable. Buttons keep working.
 
 ## Core interaction
 
-Two buttons, four actions. `BtnA` is G2 / KEYA / yellow; `BtnB` is G1 / KEYB / blue — which one is
-physically under the thumb is a question for `validate.ino`, and the mapping should follow the
-answer, not the label.
+Two buttons, four actions. **Verified on hardware:** `BtnA` is the **left** button under the thumb
+(G2 / KEYA / yellow); `BtnB` is the **right** button under the forefinger (G1 / KEYB / blue).
 
 | Input | Action | Haptic |
 |---|---|---|
@@ -104,7 +103,7 @@ Dark background, one dominant number, everything else secondary.
         +---------------------+
 ```
 
-- `setTextDatum(middle_center)` and draw everything relative to (233, 233).
+- `setTextDatum(middle_center)` and draw everything relative to **(234, 234)** — the verified centre.
 - Save percentage only appears once there are enough shots to mean anything — showing `1.000`
   after one save is noise.
 - Colour is doing real work here: saves green, goals red, and the whole screen flashing briefly on
@@ -169,7 +168,8 @@ wall-clock, so pauses between drills or between periods do not inflate the shot 
 | 0 | `validate/` — hardware facts confirmed, all 9 open questions closed | **done, verified on device** |
 | 1 | `launcher/` app shell + shot counter MVP — save/goal/remove, haptics, big-number display, NVS on every event | **built, on device, lightly tested** |
 | 1b | Supporting apps — stopwatch, Wi-Fi/NTP time sync, brightness settings | **built, untested** |
-| 2 | Team modes — separate counters selected by device orientation | design open, see below |
+| 1c | GoPro BLE HiLight — every shot tags the moment in the recording | **built, tagging unverified against a real clip** |
+| 2 | Team modes — separate counters selected by screen orientation | **built, untested on ice** |
 | 3 | Session lifecycle — explicit stop, end-of-session summary screen, per-period splits | not started |
 | 4 | History — per-session files on FATFS, review previous sessions on-device | not started |
 | 5 | Export — Wi-Fi SoftAP serving CSV at `192.168.4.1`, the pattern the factory firmware uses | not started |

@@ -50,8 +50,18 @@ bool hilight();             // tag the current moment - the one that matters her
 bool shutter(bool on);      // start / stop recording
 bool sleep();               // put the camera to sleep
 
-// Call from the app loop. Sends the keep-alive the camera needs to hold the
-// link open, and services connection state.
+// Call from the LAUNCHER loop, every iteration, regardless of which app is
+// active. Sends the keep-alive the camera needs to hold the link open, and
+// drives automatic reconnection.
 void service();
+
+// Auto-reconnect turns itself on after the first successful link and off on an
+// explicit disconnect, so "I meant to disconnect" is never overridden.
+bool autoReconnectEnabled();
+
+// One-shot: returns true exactly once after an established link drops. The
+// launcher turns this into an alert buzz so a link lost mid-period is noticed
+// during the game rather than discovered afterwards.
+bool takeLinkLostEvent();
 
 }  // namespace gopro

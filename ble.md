@@ -189,22 +189,47 @@ leaving" rule, and it is the one place battery is traded for function.
 
 ---
 
-## Next step: HiLight on every shot
+## HiLight on every shot — wired in
 
-The transport is deliberately separate from the UI (`gopro.h`), so the shot counter can call:
+The shot counter now tags the moment on **every** save and goal:
 
 ```cpp
-if (gopro::isReady()) gopro::hilight();
+save();                                    // count persisted FIRST
+if (gopro::isReady()) gopro::hilight();    // then best-effort tag
 ```
 
-when a save or goal is logged. That is the feature this whole section exists for. It is **not wired
-up yet** — pairing and manual HiLight need to be proven on the real camera first, because a tag
-that silently fails is worse than no tag at all.
+**Ordering is deliberate.** The count reaches NVS before the tag is attempted, so a blocked write,
+a sleeping camera or a dropped link can never cost a count. BLE is best-effort; the number on
+screen is not.
 
-When it is wired in, the open questions are:
+### Link management
 
-- **Should a failed tag be visible?** A distinct haptic on failure seems right; a silent failure
-  means discovering after the game that nothing was marked.
-- **Tag on every shot, or only goals?** Every shot could mean hundreds of HiLights in a game.
-- **What happens when the camera sleeps mid-period?** The link drops and reconnect needs to be
-  automatic, or the operator will not notice.
+`gopro::service()` runs in the **launcher** loop, not inside an app, so the link survives switching
+apps and the shot counter never touches BLE plumbing. It does two jobs:
+
+- **Keep-alive** every 3 s while connected.
+- **Auto-reconnect** every 20 s when the link is down — but only after a link has succeeded once,
+  and never after an explicit disconnect (otherwise the disconnect button would appear broken).
+
+Reconnects skip the scan entirely by remembering the camera's address: a direct connect is a second
+or two instead of eight, and does not spend battery listening on all three advertising channels.
+It falls back to a full scan if the direct attempt fails.
+
+### Losing the link is a haptic event
+
+When an established link drops, the launcher fires **`BUZZ_ALERT`** — three insistent pulses, unlike
+any other pattern in the vocabulary. This exists because the failure is otherwise invisible:
+tagging silently stops, counting carries on as normal, and you would discover the gap only when
+reviewing the video.
+
+The shot counter also shows a small link indicator under the clock: **`GP`** in green when linked,
+amber **`GP..`** while auto-reconnect is retrying. It only appears once a camera has been paired, so
+a session without a camera stays uncluttered.
+
+### Still open
+
+- **Tag volume.** Every shot means a busy game could produce 200+ HiLights in one file. If that
+  proves unwieldy in Quik, the fallback is goals-always plus a save-tagging toggle in Settings.
+- **Camera sleep.** Auto-reconnect handles it, but the camera also has to be recording for a tag to
+  land. A HiLight sent while idle is accepted and goes nowhere.
+- **Verification.** Tagging has not yet been confirmed against a real recording end to end.

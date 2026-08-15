@@ -22,6 +22,10 @@ const uint16_t PAT_RAMP[]   = { 25, 45, 25, 45, 60 };
 const uint16_t PAT_MODE_HOME[] = { 170, 90, 55 };   // LONG then short
 const uint16_t PAT_MODE_AWAY[] = { 55, 90, 170 };   // short then LONG
 
+// Deliberately insistent and unlike anything else: this only fires when
+// something the operator relies on has stopped working.
+const uint16_t PAT_ALERT[] = { 130, 70, 130, 70, 130 };
+
 const uint16_t* g_pat    = nullptr;
 uint8_t         g_patLen = 0;
 uint8_t         g_step   = 0;
@@ -51,6 +55,7 @@ void buzz(Buzz pattern) {
     case BUZZ_RAMP:   g_pat = PAT_RAMP;   g_patLen = 5; break;
     case BUZZ_MODE_HOME: g_pat = PAT_MODE_HOME; g_patLen = 3; break;
     case BUZZ_MODE_AWAY: g_pat = PAT_MODE_AWAY; g_patLen = 3; break;
+    case BUZZ_ALERT:     g_pat = PAT_ALERT;     g_patLen = 5; break;
     default:          buzzStop(); return;
   }
   g_step = 0;
