@@ -168,7 +168,7 @@ wall-clock, so pauses between drills or between periods do not inflate the shot 
 | 0 | `validate/` — hardware facts confirmed, all 9 open questions closed | **done, verified on device** |
 | 1 | `launcher/` app shell + shot counter MVP — save/goal/remove, haptics, big-number display, NVS on every event | **built, on device, lightly tested** |
 | 1b | Supporting apps — stopwatch, Wi-Fi/NTP time sync, brightness settings | **built, untested** |
-| 1c | GoPro BLE HiLight — every shot tags the moment in the recording | **built, tagging unverified against a real clip** |
+| 1c | GoPro BLE HiLight — every shot tags the moment in the recording | **done, verified on a HERO12** |
 | 2 | Team modes — separate counters selected by screen orientation | **built, untested on ice** |
 | 3 | Session lifecycle — explicit stop, end-of-session summary screen, per-period splits | not started |
 | 4 | History — per-session files on FATFS, review previous sessions on-device | not started |

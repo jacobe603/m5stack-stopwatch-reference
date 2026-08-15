@@ -258,3 +258,51 @@ amber under 40%, red under 15%.
 
 **Rule:** indicators earn colour by demanding attention. Reserve the app's semantic colours
 (save green, goal red) for events, and keep ambient status desaturated.
+
+
+---
+
+## 2026-08-15 (later still) — GoPro BLE
+
+### The failure mode that proves nothing
+
+The GoPro accepts an **unencrypted** BLE connection, allows service discovery, allows writes to the
+command characteristic, and then **silently ignores every command**. Writes report success.
+
+That means the obvious sanity checks are all worthless as evidence:
+
+| Observation | Proves the link works? |
+|---|---|
+| Scan finds the camera | No |
+| Connect succeeds | No |
+| Service and characteristic discovery succeed | No |
+| `writeValue()` returns true | **No** |
+| The device's own screen says "sent" | **No** |
+| **The camera visibly reacts** (starts recording, shows "HiLight") | **Yes** |
+
+Only the last line is proof, because only the camera can confirm it acted. This was found *before*
+writing code by reading [gopro/OpenGoPro discussion #894](https://github.com/gopro/OpenGoPro/discussions/894),
+where an ESP32-S3 user hit exactly this and their commands worked from Windows and iPhone.
+
+**Generalisable rule:** when integrating with a device you do not control, decide in advance what
+observation would constitute proof, and make sure it is something *the other device* does. Local
+success codes are not evidence about a remote peer.
+
+Fix: `setSecurityAuth(true, false, true)` before connecting, `secureConnection()` after. Both
+connect paths (direct-by-address and scan) funnel through one `secureAndDiscover()` so the step
+cannot be skipped on one of them.
+
+### Verified 2026-08-15 on a HERO12 Black
+
+Record start/stop worked, and HiLight made the camera display "HiLight" on its own screen
+mid-recording. Pairing, bonding, keep-alive and reconnect all confirmed.
+
+### Design note: best-effort integrations need an ordering rule
+
+The shot counter persists the count to NVS **before** attempting the BLE tag. A failed, blocked or
+ignored tag can never cost a count. Stated as a rule: **when a reliable local action and an
+unreliable remote one happen together, commit the local one first.**
+
+The corollary is that a silent remote failure must become visible some other way — hence
+`BUZZ_ALERT` on link loss and the `GP` / `GP..` indicator. Without those, tagging stops and
+counting carries on looking perfectly normal.

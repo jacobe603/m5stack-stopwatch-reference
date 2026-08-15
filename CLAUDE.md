@@ -244,7 +244,7 @@ auxiliary GPIO are deliberately out of scope for now.
 | RTC (RX8130CE) | `wireless.md` | Yes | Yes |
 | IMU (BMI270) | this file | Yes | Not yet |
 | Wi-Fi | `wireless.md` | Radio confirmed; app untested | Yes |
-| BLE | `ble.md` | Radio confirmed; GoPro app untested | Yes (GoPro) |
+| BLE | `ble.md` | **Yes — GoPro HERO12 verified end to end** | Yes (GoPro HiLight) |
 | Speaker + AW8737A amp | `audio.md` | **No** | No |
 | Microphone | `audio.md` | **No** | No |
 | IO expander (M5IOE1) | `hardware-specs.md` | Indirectly | Via M5Unified |

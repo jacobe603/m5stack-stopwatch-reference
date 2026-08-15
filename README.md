@@ -10,8 +10,8 @@ The application goal is a **hockey goalie shot counter**. See [`shot-counter.md`
 
 ## Status
 
-**Partially verified on hardware, 2026-08-15.** `validate/validate.ino` was compiled, flashed and
-run on a real StopWatch. Runtime readout:
+**Verified on hardware, 2026-08-15.** `validate/validate.ino` was compiled, flashed and run on a
+real StopWatch, and the launcher apps were exercised on the device. Runtime readout:
 
 ```
 Board id:  30  (30 == StopWatch)      Chip:       ESP32-S3 rev 2
@@ -30,11 +30,11 @@ RTC:       2026-08-15 16:13:16        IMU: bmi270
 | **Framebuffer ~436 KB** | `M5.begin()` takes 446,104 bytes of PSRAM; 438,048 is the 468x468x2 buffer. 7.9 MB left. |
 | **RTC ships correct** | Read the real date and time — no NTP needed for a sane timestamp. |
 | Battery, IMU, colour depth | 100% / 4170 mV; `imu_bmi270`; RGB565 |
-
 | **Buttons** | **Left (thumb) = `BtnA`** (G2, KEYA/yellow); **right (forefinger) = `BtnB`** (G1, KEYB/blue). 1:1 with no bounce. |
 | **Touch covers the whole panel** | The `x_max = 233` config looked like it would clamp to a quadrant. It does not — taps spanned x 24..452, y 20..462. Single-point, no calibration needed. |
 | **Vibration motor works** | `setVibration(200)` for 60 ms is clearly felt. |
 | **IMU reads in g, +Z out of the screen** | Face-up: `az = +1.01`, `ax`/`ay` ≈ 0.01-0.05. No axis correction needed. |
+| **GoPro BLE control works** | HERO12 Black: pairing, record start/stop and HiLight tagging all confirmed. |
 
 **All nine open questions are closed.** The hardware is characterised. What remains unmeasured is
 battery runtime — the figures in [`power-management.md`](power-management.md) are arithmetic, not
@@ -96,7 +96,7 @@ block it. Persist anything you care about to NVS at the moment it changes.
 
 **The screen is a circle, not a square.** M5GFX configures 468x468 with a 6-pixel X offset over a
 480x480 memory window; the panel shows 466. Corners of the bounding box do not physically exist.
-Lay out radially from (233, 233).
+Lay out radially from **(234, 234)**.
 
 ## Corrections to the official docs
 
@@ -117,18 +117,26 @@ Lay out radially from (233, 233).
 | [`build-setup.md`](build-setup.md) | Arduino CLI/IDE, PlatformIO, ESP-IDF, UIFlow2, download mode, troubleshooting |
 | [`display-api.md`](display-api.md) | CO5300 + M5GFX: framebuffer model, round-screen geometry, touch, brightness |
 | [`power-management.md`](power-management.md) | M5PM1, battery, charge current, vibration motor, runtime budget |
+| [`audio.md`](audio.md) | ES8311 codec, speaker, microphone, I2S routing |
+| [`wireless.md`](wireless.md) | Wi-Fi, SoftAP, NTP, and the UTC-in-RTC time model |
+| [`ble.md`](ble.md) | BLE in depth: the GoPro control protocol and other target devices |
 | [`shot-counter.md`](shot-counter.md) | The goalie shot counter: interaction design, data model, roadmap |
+| [`lessons-learned.md`](lessons-learned.md) | Running log of what actually bit us, and why |
 | [`references.md`](references.md) | Annotated links: official docs, datasheets, community projects |
-| [`validate/`](validate/) | Hardware validation sketch — **run this first** |
+| [`launcher/`](launcher/) | **The application** — app shell, shot counter, stopwatch, GoPro, Wi-Fi, settings |
+| [`validate/`](validate/) | Hardware validation sketch — **run this first on a new device** |
+| [`tools/capture.py`](tools/capture.py) | Bounded serial capture that does not trip download mode |
 | [`docs/`](docs/) | Official C152 datasheet PDF |
 
 ## The shot counter, in one paragraph
 
-Operated by a coach or parent on the bench, recording **saves and goals** with shots and save
-percentage derived. The operator is watching the game, not the device, so the **two physical
-buttons plus the vibration motor do the counting**: one button logs a save, the other a goal, a
-long press undoes, and each event confirms with a distinct haptic pattern so it works without a
-glance. Touch is bare-handed and available, but it stays off the critical path — setup, correcting
+Operated by a coach or parent on the bench, recording **saves and goals** for **two goalies** with
+shots and save percentage derived. The operator is watching the game, not the device, so the **two
+physical buttons plus the vibration motor do the counting**: left logs a save, right logs a goal,
+holding either takes one back, and each event confirms with a distinct haptic pattern so it works
+without a glance. **Flipping the device face-down switches to the opposing goalie** — an
+intentionally eyes-free mode where a mirror-image buzz tells you which counter is live. Every shot
+also fires a **GoPro HiLight**, so the video is navigable shot by shot. Touch is bare-handed and available, but it stays off the critical path — setup, correcting
 a mistake between whistles, end-of-session review, export. The round screen shows one huge shot
 count readable at arm's length, with saves, goals and save percentage secondary. Counters go to NVS
 on every single press, because the user can power the device off at any moment and the firmware

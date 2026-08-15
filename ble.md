@@ -22,6 +22,11 @@ the launcher is 43% of the 3 MB app partition with Wi-Fi and BLE both linked in.
 
 ## GoPro — the reason this exists
 
+> **VERIFIED ON HARDWARE 2026-08-15** against a HERO12 Black. Record start/stop both worked, and
+> pressing HiLight made the camera display "HiLight" on its own screen mid-recording. That
+> on-camera indicator is the camera acknowledging the command, which is the proof that matters —
+> the unencrypted failure mode produces no camera-side reaction at all.
+
 **Goal: mark the moment.** Press a button, and the current instant is tagged in the recording. For
 hockey that turns every shot the goalie faces into a navigable marker instead of something you
 scrub for afterwards.
@@ -226,10 +231,15 @@ The shot counter also shows a small link indicator under the clock: **`GP`** in 
 amber **`GP..`** while auto-reconnect is retrying. It only appears once a camera has been paired, so
 a session without a camera stays uncluttered.
 
+### Verified
+
+Pairing, bonding, record start/stop, HiLight and keep-alive all confirmed on a HERO12 Black. The
+camera shows "HiLight" on screen for each tag, so the operator gets independent confirmation from
+the camera as well as the haptic from the StopWatch.
+
 ### Still open
 
 - **Tag volume.** Every shot means a busy game could produce 200+ HiLights in one file. If that
   proves unwieldy in Quik, the fallback is goals-always plus a save-tagging toggle in Settings.
 - **Camera sleep.** Auto-reconnect handles it, but the camera also has to be recording for a tag to
   land. A HiLight sent while idle is accepted and goes nowhere.
-- **Verification.** Tagging has not yet been confirmed against a real recording end to end.
