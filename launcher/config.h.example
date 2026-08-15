@@ -37,3 +37,16 @@
 //
 // Read "M3.2.0" as "month 3, week 2, weekday 0 (Sunday)".
 #define TZ_POSIX "CST6CDT,M3.2.0,M11.1.0"
+
+// --- BLE keyboard (HID) ----------------------------------------------------
+// The string the BLE KEYBOARD app types on a button press. The motivating use
+// is a username at a sign-in screen.
+//
+// SECURITY: anything compiled into the firmware can be recovered from a flash
+// dump by anyone holding the device, and the device will type it to any host
+// it is bonded with. A username is reasonable to store this way. A password is
+// not - treat this as "saves typing", never as a secret store.
+#define HID_TEXT "your-username"
+
+// Name Windows shows in its Bluetooth device list.
+#define HID_DEVICE_NAME "M5 StopWatch"

@@ -134,17 +134,69 @@ polls a state variable. Any BLE work with a multi-second worst case needs the sa
 
 Honest assessment of each, since only the GoPro case has a clear payoff.
 
-### Windows 11 laptop — easy and genuinely useful
+### Windows 11 laptop — BUILT AND VERIFIED (`launcher/hid.cpp`, `app_hid.cpp`)
 
-Windows has good BLE **HID** support. The StopWatch can advertise as a BLE keyboard and type into
-whatever has focus. That makes it a two-button macro pad: a clicker for presentations, a hotkey for
-OBS scene switching or clip-marking, a shutter trigger.
+The StopWatch advertises as a BLE keyboard and types a string stored in `config.h` as `HID_TEXT`.
 
-`Stopwatch-Micro` already proves BLE HID works on this exact hardware. NimBLE-Arduino ships HID
-support (`NimBLEHIDDevice`, and the `HIDKeyboardTypes.h` header is already in the library).
+#### The limitation that matters most
 
-**Best pairing with this project:** if you record hockey to a laptop rather than a GoPro, a HiLight
-becomes a keystroke that marks the clip in your recording software.
+> **A BLE keyboard does not work at the Windows sign-in screen after a reboot.**
+
+Windows does not bring the Bluetooth LE stack and its bonding data up early enough for the logon
+desktop on a cold boot. What actually works:
+
+| Situation | BLE keyboard usable? |
+|---|---|
+| Reboot -> sign-in screen | **No** |
+| Sign out -> sign-in screen | Usually yes — the stack is already running |
+| Lock (Win+L) -> lock screen | Usually yes |
+| Anywhere inside a session | Yes |
+
+This is a Windows platform behaviour, not something the firmware can fix, and no amount of
+auto-start on the device side changes it — the device advertises fine, Windows simply is not
+listening yet.
+
+**A USB HID device would work at the sign-in screen.** The obstacle is that this board's USB port is
+the native USB-Serial/JTAG peripheral used for flashing and serial; turning it into a USB HID gadget
+means giving that up, and the ESP32-S3 cannot present both on the same port.
+
+So treat this as: **a lock-screen helper and an in-session macro key**, not a substitute for typing
+your username after a reboot.
+
+#### Implementation notes
+
+- Standard boot-protocol keyboard report map: 8-byte input report
+  `[modifiers][reserved][key1..key6]`, report ID 1.
+- Appearance is set to `0x03C1` (HID keyboard) so Windows shows the right icon and treats it as a
+  keyboard rather than a generic peripheral.
+- **Every key press must be followed by a release report.** Sending only the press leaves the host
+  repeating that character forever.
+- A ~12 ms inter-key delay: hosts drop keys sent faster than they poll, and a login field that
+  silently loses characters is worse than a slow one.
+- Pairing is Just Works (`BLE_HS_IO_NO_INPUT_OUTPUT`). **Verified: Windows 11 accepts this for a
+  BLE HID keyboard** and does not demand a passkey.
+- **The advertised name must be set explicitly.** NimBLE puts the device name in the GAP service,
+  but that is not what a host reads while scanning. Without `adv->setName()`, Windows falls back to
+  a generic name derived from the appearance value - literally "keyboard". Cost an entire
+  re-pair to discover.
+
+#### Storing text in firmware
+
+`HID_TEXT` is compiled into the binary. Anyone holding the device can recover it from a flash dump,
+and the device will type it to any host it is bonded with on a button press.
+
+**A username is a reasonable thing to store this way. A password is not.** This is a
+saves-you-typing convenience, never a secret store.
+
+#### Sharing the radio with the GoPro
+
+The GoPro integration is a BLE **central**; the keyboard is a BLE **peripheral**. NimBLE supports
+both at once, but `NimBLEDevice::init()`/`deinit()` are global — closing the GoPro app would
+otherwise tear the stack down under an active keyboard link.
+
+`ble_core.cpp` reference-counts the stack: it comes up on the first `acquire()` and only goes down
+on the last `release()`. Both subsystems go through it, and the shared security policy is applied
+once, there.
 
 ### Android phone — useful, more work
 
@@ -176,7 +228,7 @@ cheaper.
 | Device | Role for StopWatch | Effort | Payoff |
 |---|---|---|---|
 | **GoPro HERO12** | central -> camera | **done** | **High — HiLight tagging is the whole point** |
-| Windows 11 | peripheral (BLE HID) | Low | Medium — keystroke marks clips, macro pad |
+| **Windows 11** | peripheral (BLE HID) | **done** | Medium — lock screen and in-session macro, **not** post-reboot sign-in |
 | Android | peripheral (HID or GATT) | Low / High | Low / Medium |
 | Garmin Fenix 7 | peripheral (GATT) + Connect IQ app | High | Low |
 

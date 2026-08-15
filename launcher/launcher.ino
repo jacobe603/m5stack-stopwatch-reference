@@ -22,6 +22,15 @@
 #include "apps.h"
 #include "ui.h"
 #include "gopro.h"
+#include "hid.h"
+#include "ble_core.h"
+
+#if __has_include("config.h")
+  #include "config.h"
+#endif
+#ifndef HID_DEVICE_NAME
+  #define HID_DEVICE_NAME "M5 StopWatch"
+#endif
 
 // --- Registry --------------------------------------------------------------
 // Order is the order they appear in the launcher. Shot counter first: it is
@@ -31,6 +40,7 @@ const App* const APPS[] = {
   &APP_STOPWATCH,
   &APP_WIFI,
   &APP_GOPRO,
+  &APP_HID,
   &APP_SETTINGS,
 };
 constexpr int APP_COUNT = sizeof(APPS) / sizeof(APPS[0]);
@@ -143,6 +153,21 @@ void setup() {
   M5.Rtc.setSystemTimeFromRtc();
 
   M5.Display.setBrightness(loadBrightness());
+
+  // Optional: come up as a BLE keyboard immediately, so it is already
+  // advertising before anyone opens an app. See hid.h for what this can and
+  // cannot do at a Windows sign-in screen.
+  // Set the BLE name before anything can bring the stack up - it is baked in
+  // at init() and cannot be changed afterwards.
+  blecore::setName(HID_DEVICE_NAME);
+
+  g_sys.begin("sys", true);
+  const bool hidAuto = g_sys.getBool("hidauto", false);
+  g_sys.end();
+  if (hidAuto) {
+    hid::begin();
+    Serial.println("HID: auto-start enabled, advertising");
+  }
 }
 
 void loop() {
@@ -170,12 +195,9 @@ void loop() {
     if (M5.Touch.getCount()) {
       auto t = M5.Touch.getDetail(0);
       if (t.wasPressed()) {
-        // Tapping the name area opens; anywhere else cycles.
-        const int dy = t.y - ui::CY;
-        if (dy > -60 && dy < 60) {
-          enterApp(g_sel);
-          return;
-        }
+        // Touch only ever CHANGES the highlight - it never launches. Opening
+        // an app is a deliberate button press, so a stray touch while the
+        // device is being picked up cannot drop you into an app.
         g_sel = (g_sel + 1) % APP_COUNT;
         ui::buzz(ui::BUZZ_TICK);
         g_dirty = true;

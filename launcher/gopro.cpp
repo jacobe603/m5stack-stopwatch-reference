@@ -1,5 +1,7 @@
 #include "gopro.h"
 
+#include "ble_core.h"
+
 #include <NimBLEDevice.h>
 
 namespace gopro {
@@ -234,13 +236,10 @@ bool write(NimBLERemoteCharacteristic* chr, const uint8_t* tlv, size_t len) {
 
 void begin() {
   if (g_stackUp) return;
-  NimBLEDevice::init("M5StopWatch");
-  NimBLEDevice::setPower(3);   // dBm
-
-  // Bonding ON, MITM off, secure connections on. This is the whole ballgame.
-  NimBLEDevice::setSecurityAuth(true, false, true);
-  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
-
+  // Shared with the HID keyboard, which is a peripheral while this is a
+  // central. blecore owns init/deinit and the security policy so neither can
+  // pull the stack out from under the other.
+  blecore::acquire();
   g_stackUp = true;
   g_state = IDLE;
   g_error[0] = '\0';
@@ -251,7 +250,7 @@ void end() {
   if (g_client && g_client->isConnected()) g_client->disconnect();
   // Do not tear the stack down while the worker is mid-connect.
   if (!g_taskBusy) {
-    NimBLEDevice::deinit(true);
+    blecore::release();
     g_client = nullptr;
     g_chrCmd = nullptr;
     g_chrSet = nullptr;

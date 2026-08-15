@@ -60,4 +60,5 @@ extern const App APP_SHOTCOUNTER;
 extern const App APP_STOPWATCH;
 extern const App APP_WIFI;
 extern const App APP_GOPRO;
+extern const App APP_HID;
 extern const App APP_SETTINGS;
