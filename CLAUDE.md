@@ -1,0 +1,274 @@
+# M5Stack StopWatch — Project Reference
+
+Reference folder for building apps on the **M5Stack StopWatch (SKU C152)** — ESP32-S3R8 driving a
+1.75" round AMOLED (466x466, CO5300 over QSPI) with two programmable buttons, touch, IMU, RTC,
+audio in/out, a vibration motor and a 450 mAh battery.
+
+**Goal of this repo: a hockey goalie shot counter.** See `shot-counter.md` for the application design.
+
+This file is the entry point. It carries the facts that must never be re-derived. Detail lives in the
+files listed at the bottom — read them lazily, when the task needs them.
+
+> **Validation status: PARTIALLY VERIFIED ON HARDWARE (2026-08-15).**
+> `validate/validate.ino` ran on a real device and settled six of nine open questions — see the
+> readout below. Three remain open because they need physical interaction: touch coordinate
+> coverage, button identification, and IMU axis orientation.
+> Everything else is traced to a primary source — the official C152 datasheet PDF (rev 2026-08-11,
+> in `docs/`), the M5Stack Arduino core `boards.txt`/variant installed on this machine, or the
+> M5GFX / M5Unified source that drives this board. Items still marked **UNVERIFIED** are the ones
+> most likely to bite.
+
+---
+
+## Critical facts
+
+| Fact | Value |
+|---|---|
+| SoC | ESP32-S3R8, Xtensa LX7 dual-core, 240 MHz |
+| Flash | 16 MB |
+| PSRAM | 8 MB, **Octal (OPI)** — mandatory, see below |
+| Panel | CO5300, 1.75" round AMOLED, **466x466**, QSPI, RGB565 |
+| Touch | CST820B, I2C `0x15` (driven by M5GFX's `Touch_CST816S`) |
+| Buttons | 2 programmable (G2 = KEYA/yellow, G1 = KEYB/blue) + power button (PMIC-managed) |
+| IMU | BMI270, I2C `0x68` |
+| RTC | **RX8130CE**, I2C `0x32` — *not* the BM8563/PCF8563 used on most M5 gear |
+| Audio | ES8311 codec `0x18`, MEMS mic, AW8737A amp, 8 ohm 1 W speaker |
+| Haptics | Vibration motor on M5IOE1 IO9, PWM @ 2 kHz |
+| PMIC | M5PM1, I2C `0x6E` |
+| IO expander | M5IOE1, I2C `0x4F` |
+| Battery | 450 mAh, charge current 185 mA default / 425 mA selectable |
+| Library | **M5Unified** (>= 0.2.19) + **M5GFX** (>= 0.2.26) |
+| Arduino FQBN | `m5stack:esp32:m5stack_stopwatch` (package `m5stack`, **not** stock Espressif) |
+
+### OPI PSRAM is mandatory — the display will not come up without it
+
+M5GFX guards StopWatch panel initialization behind a compile-time check
+(`M5GFX.cpp`, `board_M5StopWatch` branch):
+
+```
+#if !(defined(CONFIG_ESP32S3_SPIRAM_SUPPORT))
+  ESP_LOGE(LIBRARY_NAME, "M5StopWatch need OPI-PSRAM enabled");
+#elif !defined (CONFIG_SPIRAM_MODE_OCT)
+  ESP_LOGE(LIBRARY_NAME, "M5StopWatch need OPI-PSRAM enabled");
+#else
+  ... entire panel + touch setup ...
+#endif
+```
+
+If PSRAM is off or set to QSPI, the whole init block is compiled out: the board autodetects, logs
+the error, and you get **no display and no touch** — not a crash, just a dark screen. In PlatformIO
+that is `board_build.arduino.memory_type = qio_opi`. In Arduino IDE it is the **PSRAM: "OPI PSRAM"**
+board menu entry (the first entry, so `arduino-cli` picks it by default — but the base property in
+`boards.txt` is `psram_type=qspi`, so **never select "QSPI PSRAM" by hand**).
+
+### The panel is a framebuffer panel, not a direct-write panel
+
+`M5GFX::init` wraps `Panel_StopWatch` in a `Panel_AMOLED_Framebuffer` with `setAutoDisplay(true)`.
+Every draw call lands in a **~438 KB RGB565 buffer in PSRAM** (468 x 468 x 2), which is then pushed
+to the panel. Consequences:
+
+- Drawing is cheap; *pushing* is the cost. Batch your drawing.
+- You do not need your own `M5Canvas` for flicker-free updates — you already have one.
+- Budget PSRAM accordingly before allocating large buffers of your own.
+
+### Round screen: the drawing surface is 468 x 468, and corners do not exist
+
+**Verified on hardware:** `M5.Display.width()` and `.height()` both return **468**, in every
+rotation. M5GFX sets `panel_width = panel_height = 468` with `offset_x = 6` against a 480x480
+memory window, and programs the Tear Effect line to `0x1D2` (466) — the glass shows 466.
+
+Draw against a **468 x 468 square whose centre is (234, 234)**, and treat only the inscribed
+**circle of radius ~233** as visible. Anything in the corners of the bounding square is lost with
+no warning. Layout radially — arcs, rings and centred text — not in rectangles.
+
+```cpp
+constexpr int W = 468, CX = 234, CY = 234, R = 233;
+// Largest square that fits inside the circle: side = 2R/sqrt(2) ~= 329
+constexpr int SAFE_X0 = 69, SAFE_Y0 = 69, SAFE_W = 330, SAFE_H = 330;
+```
+
+### The power button is not a GPIO
+
+Short press = power on / reset. **Double press quickly = power off.** It is wired to the M5PM1, not
+to the ESP32, so you cannot read it and you cannot stop the user powering the device down mid-count.
+Anything that must survive shutdown has to be in NVS (`Preferences`) **at the moment it changes**.
+
+Only `M5.BtnA` (G2, KEYA, yellow) and `M5.BtnB` (G1, KEYB, blue) are readable, both active-low
+plain GPIO inputs.
+
+### Do not connect a battery to the pin labelled BAT
+
+Official erratum on the datasheet's first page: on some batches the rear-bus pin **silkscreened
+`BAT` is actually `5V IN`**, an input for external 5 V supply. Connecting a lithium cell there is a
+hardware-destroying mistake. It is pin 14 of the EXT 2.54 bus — see `hardware-specs.md`.
+
+### Entering download mode
+
+**Hold the power button ~2 seconds until the internal green LED lights, then release.** Unlike the
+PaperS3 this is the documented, expected procedure for this board.
+
+---
+
+## Minimal working sketch
+
+```cpp
+#include <M5Unified.h>
+
+void setup() {
+  auto cfg = M5.config();
+  M5.begin(cfg);
+
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setTextDatum(middle_center);
+  M5.Display.setTextSize(3);
+  M5.Display.drawString("Hello StopWatch", 234, 234);   // 468/2
+}
+
+void loop() {
+  M5.update();
+  if (M5.BtnA.wasPressed()) M5.Power.setVibration(180);
+  if (M5.BtnA.wasReleased()) M5.Power.setVibration(0);
+}
+```
+
+## Verified hardware readout — 2026-08-15
+
+```
+Board id:  30  (30 == StopWatch)      Chip:       ESP32-S3 rev 2
+CPU:       240 MHz, 2 core            Flash:      16777216 bytes
+PSRAM:     8388608 bytes              PSRAM free: 7942504 bytes
+Heap free: 285512 bytes               ColorDepth: 16  (rgb565)
+Default:   468 x 468                  Rotation 0-3: 468 x 468 (all)
+Batt:      100%  4170 mV  chg=1       ExtOutput:  1  (PORT.A 5V)
+RTC:       2026-08-15 16:13:16        RTC enable: 1
+IMU:       enabled=1 type=6 (bmi270)
+```
+
+Settled by this run:
+
+| Finding | Detail |
+|---|---|
+| **Autodetect works** | `M5.getBoard()` = 30 = `board_M5StopWatch`. |
+| **The panel is 468 x 468** | Not 466, not 480. `width()`/`height()` both return **468**, so the centre by `width()/2` is **(234, 234)**. Rotation does not change dimensions — it is a square. |
+| **Framebuffer costs ~436 KB PSRAM** | 8388608 - 7942504 = 446,104 bytes used at `M5.begin()`; 468 x 468 x 2 = 438,048 of that is the framebuffer. Prediction confirmed. 7.9 MB PSRAM still free. |
+| **Colour depth is RGB565** | `getColorDepth()` = 16. |
+| **The RTC ships correct** | Read `2026-08-15 16:13:16` — the real date. Unlike the PaperS3, which boots at year 2077. Usable immediately, no NTP needed to get a sane timestamp. |
+| **Battery reads sanely** | 100% at 4170 mV. |
+| **`isCharging()` flickers when full** | Returned `1` then `0` seconds apart at 4170/4164 mV. Charge termination cycling. **Debounce it**; do not treat a single read as truth. |
+| **IMU is live** | `imu_t` 6 = `imu_bmi270`. |
+| **PORT.A 5V is ON after `M5.begin()`** | `getExtOutput()` = 1. Earlier assumption that it defaults off was wrong. |
+
+### Buttons — physical mapping confirmed
+
+| Physical position | M5Unified | GPIO | Datasheet label |
+|---|---|---|---|
+| **Left (thumb)** | `M5.BtnA` | G2 | KEYA (yellow) |
+| **Right (forefinger)** | `M5.BtnB` | G1 | KEYB (blue) |
+
+Verified by pressing each and reading the serial log. No bounce or ghost presses — M5Unified's
+debounce is sufficient on its own.
+
+### Touch covers the whole panel — the `233` raw range is a red herring
+
+M5GFX configures the CST816S with `x_max = y_max = 233`, exactly half of 466, which looked like it
+would clamp input to one quadrant. **It does not.** Tapping the four edge targets returned:
+
+| Target drawn at | Reported |
+|---|---|
+| (234, 26) north | (246, 20) |
+| (234, 442) south | (240, 462) |
+| (26, 234) west | (24, 247) |
+| (442, 234) east | (452, 244) |
+
+X spans **24..452**, Y spans **20..462** — the full surface. Errors of 5-20 px are well inside a
+fingertip contact patch (the panel is ~10.5 px/mm), so **no calibration is needed**.
+
+Touch is **single-point**: `id` was always 0. Do not design two-finger gestures.
+
+### Haptics and IMU — both confirmed
+
+**The vibration motor works.** A buzz is clearly felt on `BtnA` at `setVibration(200)` for 60 ms.
+This is the eyes-off feedback channel the shot counter's interaction design depends on.
+
+**The IMU reads correctly, in units of g.** Lying flat on its back (screen up):
+
+```
+ax = 0.01..0.05     ay = 0.01..0.05     az = +1.01
+```
+
+So **+Z points out through the screen face**, and gravity registers as `az = +1` when face up,
+`az = -1` when face down. Values are **g, not m/s²**. Despite there being no axis-remap entry for
+this board in `IMU_Class.cpp`, the raw BMI270 axes land in a sane orientation — no correction
+needed.
+
+Useful consequences: `az < -0.8` is a reliable "face down" test (good for blank-the-screen), and
+the magnitude `sqrt(ax²+ay²+az²)` deviating from 1.0 indicates real acceleration rather than tilt.
+
+## Open questions
+
+**None outstanding.** All nine questions from the first pass are closed. The hardware is
+characterised; remaining unknowns are measurements rather than facts — see `power-management.md`
+for the battery-runtime figures, which are still arithmetic rather than metered.
+
+## Files in this folder
+
+| File | Contents |
+|---|---|
+| `hardware-specs.md` | Full specs, complete pin map, I2C map, M5PM1 / M5IOE1 rails, EXT bus |
+| `build-setup.md` | Arduino CLI/IDE, PlatformIO, ESP-IDF, UIFlow2, download mode, troubleshooting |
+| `display-api.md` | CO5300 + M5GFX: framebuffer model, round-screen geometry, touch, brightness |
+| `power-management.md` | M5PM1, battery, charge current, vibration motor, rails, runtime budget |
+| `audio.md` | ES8311 codec, speaker, microphone, I2S routing, `M5.Speaker` / `M5.Mic` |
+| `wireless.md` | Wi-Fi, BLE, SoftAP, NTP, and the UTC-in-RTC time model |
+| `shot-counter.md` | The goalie shot counter: requirements, input design, data model, roadmap |
+| `lessons-learned.md` | Running log of what actually bit us, and why |
+| `references.md` | Annotated links: official docs, datasheets, community projects |
+| `launcher/` | **The application.** App shell + shot counter, stopwatch, Wi-Fi time, settings |
+| `validate/` | Hardware validation sketch — run this first on a new device |
+| `tools/capture.py` | Bounded serial capture that does not trip download mode |
+| `docs/StopWatch-C152-datasheet.pdf` | Official product datasheet, rev 2026-08-11 |
+
+## Built-in peripheral coverage
+
+The goal is that this repo understands **everything built into the device**. External sensors and
+auxiliary GPIO are deliberately out of scope for now.
+
+| Subsystem | Documented in | Verified on hardware | Used by an app |
+|---|---|---|---|
+| Display (CO5300 AMOLED) | `display-api.md` | Yes | Yes |
+| Touch (CST820B) | `display-api.md` | Yes | Yes |
+| Buttons (G1 / G2) | `hardware-specs.md` | Yes | Yes |
+| Vibration motor | `power-management.md` | Yes | Yes |
+| Battery / PMIC (M5PM1) | `power-management.md` | Yes | Yes |
+| RTC (RX8130CE) | `wireless.md` | Yes | Yes |
+| IMU (BMI270) | this file | Yes | Not yet |
+| Wi-Fi | `wireless.md` | Radio confirmed; app untested | Yes |
+| BLE | `wireless.md` | Radio confirmed; nothing built | No |
+| Speaker + AW8737A amp | `audio.md` | **No** | No |
+| Microphone | `audio.md` | **No** | No |
+| IO expander (M5IOE1) | `hardware-specs.md` | Indirectly | Via M5Unified |
+| Green LED | — | n/a | **Not addressable.** PMIC-owned download-mode indicator; `_setup_led()` in M5Unified has no case for this board. |
+
+## App control conventions
+
+Set by the launcher, followed by every app:
+
+| Gesture | Meaning |
+|---|---|
+| `BtnA` click (left / thumb) | primary action |
+| `BtnA` hold | undo the primary action |
+| `BtnB` click (right / forefinger) | secondary action |
+| `BtnB` hold | undo the secondary action |
+| **Both buttons held ~1 s** | **back to the launcher** |
+
+Both-buttons-to-exit matches the factory firmware, so it is already familiar. It has one
+consequence apps must respect: forming the chord also crosses each button's individual hold
+threshold, so **every hold action must be gated on `!navChordActive()`** or reaching for the
+launcher will fire it. See `apps.h`.
+
+## Conventions used here
+
+- Every pin number, version bound, and config value carries its source.
+- Anything not confirmed against a primary source is marked **UNVERIFIED**.
+- Research date: **2026-08-15**, against m5stack:esp32 **3.3.8**, M5Unified **0.2.19**,
+  M5GFX **0.2.26**. Library versions move; re-check bounds before trusting them.

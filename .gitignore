@@ -1,0 +1,27 @@
+# Wi-Fi / secrets - NEVER commit. Copy config.h.example to config.h locally.
+**/config.h
+
+# Arduino / PlatformIO build output
+build/
+.pio/
+*.elf
+*.bin
+*.map
+*.hex
+
+# ESP-IDF
+managed_components/
+sdkconfig
+sdkconfig.old
+dependencies.lock
+
+# Flash dumps
+backup/
+*.img
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.swp

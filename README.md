@@ -1,0 +1,139 @@
+# M5Stack StopWatch — Reference & Goalie Shot Counter
+
+Development reference for the **M5Stack StopWatch (SKU C152)** — an ESP32-S3R8 with a 1.75" round
+466x466 AMOLED (CO5300 over QSPI), two programmable buttons, touch, IMU, RTC, audio in/out, a
+vibration motor and a 450 mAh battery.
+
+The application goal is a **hockey goalie shot counter**. See [`shot-counter.md`](shot-counter.md).
+
+---
+
+## Status
+
+**Partially verified on hardware, 2026-08-15.** `validate/validate.ino` was compiled, flashed and
+run on a real StopWatch. Runtime readout:
+
+```
+Board id:  30  (30 == StopWatch)      Chip:       ESP32-S3 rev 2
+CPU:       240 MHz, 2 core            Flash:      16777216 bytes
+PSRAM:     8388608 bytes              PSRAM free: 7942504 bytes
+Heap free: 285512 bytes               ColorDepth: 16  (rgb565)
+Default:   468 x 468                  Rotation 0-3: 468 x 468 (all)
+Batt:      100%  4170 mV              ExtOutput:  1  (PORT.A 5V)
+RTC:       2026-08-15 16:13:16        IMU: bmi270
+```
+
+| Confirmed | Detail |
+|---|---|
+| Board autodetect | `M5.getBoard()` = 30 = `board_M5StopWatch` |
+| **Panel is 468 x 468** | Not 466, not 480. Centre is **(234, 234)**. Identical in all four rotations. |
+| **Framebuffer ~436 KB** | `M5.begin()` takes 446,104 bytes of PSRAM; 438,048 is the 468x468x2 buffer. 7.9 MB left. |
+| **RTC ships correct** | Read the real date and time — no NTP needed for a sane timestamp. |
+| Battery, IMU, colour depth | 100% / 4170 mV; `imu_bmi270`; RGB565 |
+
+| **Buttons** | **Left (thumb) = `BtnA`** (G2, KEYA/yellow); **right (forefinger) = `BtnB`** (G1, KEYB/blue). 1:1 with no bounce. |
+| **Touch covers the whole panel** | The `x_max = 233` config looked like it would clamp to a quadrant. It does not — taps spanned x 24..452, y 20..462. Single-point, no calibration needed. |
+| **Vibration motor works** | `setVibration(200)` for 60 ms is clearly felt. |
+| **IMU reads in g, +Z out of the screen** | Face-up: `az = +1.01`, `ax`/`ay` ≈ 0.01-0.05. No axis correction needed. |
+
+**All nine open questions are closed.** The hardware is characterised. What remains unmeasured is
+battery runtime — the figures in [`power-management.md`](power-management.md) are arithmetic, not
+metered.
+
+Everything not measured is traced to a primary source — the official C152 datasheet
+([`docs/`](docs/), rev **2026-08-11**), `boards.txt` and the board variant from
+**m5stack:esp32 3.3.8**, and the **M5GFX 0.2.26** / **M5Unified 0.2.19** source that drives this
+board. Items marked **UNVERIFIED** are the ones most likely to be wrong.
+
+## Quick start
+
+The toolchain is already set up on this machine — `arduino-cli` 1.5.2-rc.1, m5stack:esp32 3.3.8,
+M5Unified 0.2.19, M5GFX 0.2.26. The only snag is that `arduino-cli.exe` lives in
+`C:\Program Files\Arduino CLI` and is **not on PATH**:
+
+```powershell
+$env:PATH = "C:\Program Files\Arduino CLI;$env:PATH"
+
+arduino-cli compile --fqbn m5stack:esp32:m5stack_stopwatch validate
+arduino-cli upload  --fqbn m5stack:esp32:m5stack_stopwatch -p COM5 validate
+arduino-cli monitor -p COM5 -c baudrate=115200
+```
+
+On a fresh machine, the setup is:
+
+```bash
+arduino-cli config add board_manager.additional_urls \
+  https://static-cdn.m5stack.com/resource/arduino/package_m5stack_index.json
+arduino-cli core update-index
+arduino-cli core install m5stack:esp32
+arduino-cli lib install M5Unified          # pulls M5GFX automatically
+```
+
+**FQBN:** `m5stack:esp32:m5stack_stopwatch` (board menu name `M5StopWatch`) — present in core
+3.3.8, and **not** in the stock Espressif core.
+
+**Board defaults are all correct** — OPI PSRAM, QIO 80 MHz, 16 MB, CDC-on-boot, hwcdc, and a
+`app3M_fat9M_16MB` partition giving 3 MB app + 9.9 MB FATFS. No board-menu changes needed.
+
+**Download mode:** hold the power button ~2 s until the internal green LED lights, then release.
+The device enumerates as `VID_303A&PID_1001` (Espressif USB-Serial/JTAG) — on this machine, COM5.
+
+## Four things that will cost you an evening
+
+**PSRAM must be OPI.** M5GFX compiles the entire StopWatch display and touch setup inside
+`#if defined(CONFIG_SPIRAM_MODE_OCT)`. Get it wrong and the board boots, autodetects, logs
+`M5StopWatch need OPI-PSRAM enabled`, and shows **nothing** — no crash, just a dark screen.
+`boards.txt` even carries a stale `psram_type=qspi` base property, overridden by the (correctly
+defaulted) PSRAM menu. In PlatformIO: `board_build.arduino.memory_type = qio_opi`.
+
+**The pin silkscreened `BAT` is actually `5V IN`.** Official erratum on page 2 of the datasheet, on
+some batches. It is pin 14 of the rear expansion bus. Connecting a lithium cell there destroys the
+board.
+
+**The power button is not a GPIO.** Short press powers on, *double press powers off*, and it is
+wired to the M5PM1 rather than the ESP32. Your firmware gets no shutdown notification and cannot
+block it. Persist anything you care about to NVS at the moment it changes.
+
+**The screen is a circle, not a square.** M5GFX configures 468x468 with a 6-pixel X offset over a
+480x480 memory window; the panel shows 466. Corners of the bounding box do not physically exist.
+Lay out radially from (233, 233).
+
+## Corrections to the official docs
+
+| Claim | Reality |
+|---|---|
+| `lib_deps` should include `M5PM1` and `M5IOE1` | Both classes are **already vendored inside M5Unified** (`src/utility/power/M5PM1_Class.hpp`, `src/utility/M5IOE1_Class.hpp`). Adding the standalone libraries is redundant and invites duplicate symbols. |
+| PlatformIO `board = esp32s3box` | Works, but you inherit the ESP32-S3-BOX's `pins_arduino.h`, not the StopWatch variant. The Arduino CLI path with `m5stack:esp32:m5stack_stopwatch` gets the right variant. |
+| Pin map lists "PORT_A: G10, G11" | It does not say which is SDA. `pins_arduino.h` says `SCL=10, SDA=11`; M5Unified's own table says `EX SCL=11, EX SDA=10`. **They disagree.** Use `M5.Ex_I2C` and let the library decide. |
+| Display is 466x466 | True as shipped glass, but M5GFX drives it as **468x468 with `offset_x = 6`**. Confirm at runtime before hard-coding layout. |
+| Board specs list Wi-Fi only | The ESP32-S3 has BLE, and a third-party firmware ships working BLE HID on this device. No Bluetooth Classic — the S3 has no BR/EDR radio. |
+
+## Repo contents
+
+| File | Contents |
+|---|---|
+| [`CLAUDE.md`](CLAUDE.md) | Condensed entry point — critical facts, traps, open questions |
+| [`hardware-specs.md`](hardware-specs.md) | Full specs, complete pin map, I2C map, M5PM1/M5IOE1 rails, EXT bus |
+| [`build-setup.md`](build-setup.md) | Arduino CLI/IDE, PlatformIO, ESP-IDF, UIFlow2, download mode, troubleshooting |
+| [`display-api.md`](display-api.md) | CO5300 + M5GFX: framebuffer model, round-screen geometry, touch, brightness |
+| [`power-management.md`](power-management.md) | M5PM1, battery, charge current, vibration motor, runtime budget |
+| [`shot-counter.md`](shot-counter.md) | The goalie shot counter: interaction design, data model, roadmap |
+| [`references.md`](references.md) | Annotated links: official docs, datasheets, community projects |
+| [`validate/`](validate/) | Hardware validation sketch — **run this first** |
+| [`docs/`](docs/) | Official C152 datasheet PDF |
+
+## The shot counter, in one paragraph
+
+Operated by a coach or parent on the bench, recording **saves and goals** with shots and save
+percentage derived. The operator is watching the game, not the device, so the **two physical
+buttons plus the vibration motor do the counting**: one button logs a save, the other a goal, a
+long press undoes, and each event confirms with a distinct haptic pattern so it works without a
+glance. Touch is bare-handed and available, but it stays off the critical path — setup, correcting
+a mistake between whistles, end-of-session review, export. The round screen shows one huge shot
+count readable at arm's length, with saves, goals and save percentage secondary. Counters go to NVS
+on every single press, because the user can power the device off at any moment and the firmware
+will never know. Full design, data model and roadmap in [`shot-counter.md`](shot-counter.md).
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

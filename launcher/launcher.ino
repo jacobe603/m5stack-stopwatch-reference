@@ -1,0 +1,207 @@
+// M5Stack StopWatch launcher.
+//
+// A shell that owns the hardware and hands control to one app at a time. Apps
+// are a static table (see apps.h) - adding one is a table entry plus a .cpp,
+// with no changes to this file beyond the entry itself.
+//
+// Build/flash:
+//   arduino-cli compile --fqbn m5stack:esp32:m5stack_stopwatch launcher
+//   arduino-cli upload  --fqbn m5stack:esp32:m5stack_stopwatch -p COM5 launcher
+//
+// If the screen stays dark, PSRAM is not set to OPI - see build-setup.md.
+// If serial is silent and the green LED is flashing, the board is in download
+// mode: short-press the power button. See lessons-learned.md.
+//
+// Navigation:
+//   Launcher   BtnB click -> next app     BtnA click -> open
+//              tap the app name           -> open
+//   In an app  BOTH BUTTONS HELD          -> back to the launcher
+
+#include <M5Unified.h>
+#include <Preferences.h>
+#include "apps.h"
+#include "ui.h"
+
+// --- Registry --------------------------------------------------------------
+// Order is the order they appear in the launcher. Shot counter first: it is
+// the reason this device exists.
+const App* const APPS[] = {
+  &APP_SHOTCOUNTER,
+  &APP_STOPWATCH,
+  &APP_WIFI,
+  &APP_SETTINGS,
+};
+constexpr int APP_COUNT = sizeof(APPS) / sizeof(APPS[0]);
+
+int  g_sel     = 0;       // highlighted app in the launcher
+int  g_active  = -1;      // index of the running app, -1 = in the launcher
+bool g_dirty   = true;
+bool g_exitReq = false;
+
+// Chord state. `g_chordLatched` blocks a second exit until both buttons come
+// back up, so one long press cannot exit twice.
+uint32_t g_chordStart   = 0;
+bool     g_chordLatched = false;
+
+Preferences g_sys;
+
+bool navChordActive() {
+  return M5.BtnA.isPressed() && M5.BtnB.isPressed();
+}
+
+void requestExitToLauncher() { g_exitReq = true; }
+
+// --- Persistent system settings --------------------------------------------
+
+uint8_t loadBrightness() {
+  g_sys.begin("sys", true);
+  const uint8_t b = g_sys.getUChar("bright", 160);
+  g_sys.end();
+  return b;
+}
+
+void saveBrightness(uint8_t b) {
+  g_sys.begin("sys", false);
+  g_sys.putUChar("bright", b);
+  g_sys.end();
+}
+
+// --- Launcher UI -----------------------------------------------------------
+
+void drawLauncher() {
+  const App* a = APPS[g_sel];
+
+  M5.Display.startWrite();
+  ui::clear();
+
+  // Position ring: one segment per app, current one lit. On a round screen
+  // this reads better than a scrollbar.
+  for (int i = 0; i < APP_COUNT; i++) {
+    const int span = 360 / APP_COUNT;
+    const int a0 = -90 + i * span + 3;
+    const int a1 = -90 + (i + 1) * span - 3;
+    M5.Display.fillArc(ui::CX, ui::CY, ui::FLASH_R0, ui::FLASH_R1, a0, a1,
+                       (i == g_sel) ? a->color : 0x2104);
+  }
+
+  ui::text(a->name, 200, a->color, &fonts::Font4, 1);
+  ui::text(a->subtitle, 244, ui::COL_DIM, &fonts::Font2, 1);
+
+  char pos[16];
+  snprintf(pos, sizeof(pos), "%d / %d", g_sel + 1, APP_COUNT);
+  ui::text(pos, 300, 0x39C7, &fonts::Font2, 1);
+
+  ui::text("A OPEN    B NEXT", 350, 0x39C7, &fonts::Font2, 1);
+
+  ui::batteryArc();
+  M5.Display.endWrite();
+}
+
+void enterApp(int idx) {
+  g_active = idx;
+  g_exitReq = false;
+  ui::buzz(ui::BUZZ_RAMP);
+  if (APPS[idx]->onEnter) APPS[idx]->onEnter();
+}
+
+void leaveApp() {
+  if (g_active >= 0 && APPS[g_active]->onExit) APPS[g_active]->onExit();
+  g_active = -1;
+  g_exitReq = false;
+  g_dirty = true;
+  ui::buzz(ui::BUZZ_RAMP);
+}
+
+// --- Arduino entry points --------------------------------------------------
+
+void setup() {
+  auto cfg = M5.config();
+  M5.begin(cfg);
+
+  Serial.begin(115200);
+  delay(2000);   // USB CDC needs time to enumerate before the first write
+
+  Serial.println();
+  Serial.println("===== StopWatch launcher =====");
+  Serial.printf("Board id:   %d (30 == StopWatch)\n", (int)M5.getBoard());
+  Serial.printf("Display:    %d x %d\n", M5.Display.width(), M5.Display.height());
+  Serial.printf("PSRAM free: %u bytes\n", ESP.getFreePsram());
+  Serial.printf("Apps:       %d\n", APP_COUNT);
+
+  // PORT.A's 5 V boost is ON after M5.begin() - measured, not assumed. Nothing
+  // is plugged into it, so switch it off rather than run the boost converter
+  // all session on a 450 mAh cell.
+  M5.Power.setExtOutput(false);
+
+  M5.BtnA.setHoldThresh(HOLD_MS);
+  M5.BtnB.setHoldThresh(HOLD_MS);
+
+  // The RTC is treated as UTC throughout; local time comes from the POSIX TZ
+  // rule applied at display time, so DST is handled without a re-sync.
+  M5.Rtc.setSystemTimeFromRtc();
+
+  M5.Display.setBrightness(loadBrightness());
+}
+
+void loop() {
+  M5.update();
+  ui::buzzService();
+  ui::flashService();
+
+  if (g_active < 0) {
+    // --- Launcher ---
+    if (M5.BtnB.wasClicked()) {
+      g_sel = (g_sel + 1) % APP_COUNT;
+      ui::buzz(ui::BUZZ_TICK);
+      g_dirty = true;
+    }
+    if (M5.BtnA.wasClicked()) {
+      enterApp(g_sel);
+      return;
+    }
+    if (M5.Touch.getCount()) {
+      auto t = M5.Touch.getDetail(0);
+      if (t.wasPressed()) {
+        // Tapping the name area opens; anywhere else cycles.
+        const int dy = t.y - ui::CY;
+        if (dy > -60 && dy < 60) {
+          enterApp(g_sel);
+          return;
+        }
+        g_sel = (g_sel + 1) % APP_COUNT;
+        ui::buzz(ui::BUZZ_TICK);
+        g_dirty = true;
+      }
+    }
+    if (g_dirty) { drawLauncher(); g_dirty = false; }
+    return;
+  }
+
+  // --- Inside an app ---
+  // Exit is both buttons held. Apps gate their own hold actions on
+  // navChordActive() so forming the chord does not also fire them.
+  if (navChordActive()) {
+    if (!g_chordLatched) {
+      if (g_chordStart == 0) {
+        g_chordStart = millis();
+      } else if (millis() - g_chordStart >= EXIT_CHORD_MS) {
+        g_chordLatched = true;
+        g_chordStart = 0;
+        leaveApp();
+        return;
+      }
+    }
+  } else {
+    g_chordStart = 0;
+    // Only clear the latch once BOTH buttons are up, so the tail of the chord
+    // release cannot start a new one.
+    if (!M5.BtnA.isPressed() && !M5.BtnB.isPressed()) g_chordLatched = false;
+  }
+
+  if (g_exitReq) {
+    leaveApp();
+    return;
+  }
+
+  if (APPS[g_active]->onLoop) APPS[g_active]->onLoop();
+}

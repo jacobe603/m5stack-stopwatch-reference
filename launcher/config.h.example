@@ -1,0 +1,39 @@
+// Copy this file to config.h and fill in your own values.
+//
+//     cp launcher/config.h.example launcher/config.h
+//
+// config.h is gitignored (see .gitignore) and must never be committed.
+//
+// The sketch compiles WITHOUT config.h - the Wi-Fi app simply reports "not
+// configured" instead of connecting. So a fresh clone builds and runs; you
+// only need this file when you want network time.
+
+#pragma once
+
+// --- Wi-Fi -----------------------------------------------------------------
+// 2.4 GHz only. The ESP32-S3 has no 5 GHz radio, so a 5 GHz-only SSID will
+// never appear, no matter how correct the password is.
+#define WIFI_SSID "your-network-name"
+#define WIFI_PASS "your-password"
+
+// --- Time ------------------------------------------------------------------
+// NIST's public NTP service. time.nist.gov round-robins across their servers,
+// which is the address NIST asks clients to use rather than a specific host.
+#define NTP_SERVER_1 "time.nist.gov"
+#define NTP_SERVER_2 "pool.ntp.org"
+
+// POSIX timezone rule, INCLUDING daylight-saving transitions. The ESP32 has no
+// timezone database, but it does understand these rules, so DST is handled
+// correctly year-round with nothing to go stale.
+//
+//   US Eastern   EST5EDT,M3.2.0,M11.1.0
+//   US Central   CST6CDT,M3.2.0,M11.1.0
+//   US Mountain  MST7MDT,M3.2.0,M11.1.0
+//   US Arizona   MST7                      (no DST)
+//   US Pacific   PST8PDT,M3.2.0,M11.1.0
+//   UK           GMT0BST,M3.5.0/1,M10.5.0
+//   Central Eur  CET-1CEST,M3.5.0,M10.5.0/3
+//   UTC          UTC0
+//
+// Read "M3.2.0" as "month 3, week 2, weekday 0 (Sunday)".
+#define TZ_POSIX "CST6CDT,M3.2.0,M11.1.0"

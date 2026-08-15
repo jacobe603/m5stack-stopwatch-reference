@@ -1,0 +1,260 @@
+# Lessons Learned
+
+A running log of things discovered by actually doing the work, newest session last. Facts that
+generalise get promoted into `CLAUDE.md`, `build-setup.md` or `hardware-specs.md`; this file keeps
+the narrative and the dead ends, which is what saves time on the next attempt.
+
+---
+
+## 2026-08-15 — first contact with the hardware
+
+### Toolchain was already there, in non-obvious places
+
+| Thing | Where it actually was |
+|---|---|
+| `arduino-cli` 1.5.2-rc.1 | `C:\Program Files\Arduino CLI\arduino-cli.exe` — **installed but not on PATH** |
+| Sketchbook / libraries | `C:\Users\jacob\OneDrive\Documents\Arduino` — **OneDrive-redirected**, so plain `Documents\Arduino` does not exist |
+| m5stack:esp32 3.3.8 | `%LOCALAPPDATA%\Arduino15\packages\m5stack\hardware\esp32\3.3.8` |
+| M5Unified 0.2.19 / M5GFX 0.2.26 | already installed, both latest |
+| esptool 5.2.0 | `%LOCALAPPDATA%\Arduino15\packages\m5stack\tools\esptool_py\5.2.0\esptool.exe` |
+
+`pyserial` was **not** installed and had to be added (`python -m pip install pyserial`).
+
+Checking `Get-Command arduino-cli` alone gives a false negative. Search `C:\Program Files` too.
+
+### The partition scheme is not what boards.txt implies
+
+`boards.txt` carries `m5stack_stopwatch.build.partitions=default` and
+`upload.maximum_size=1310720`, which reads as a 1.25 MB app partition. **It is not.** The
+`PartitionScheme` menu lists `app3M_fat9M_16MB` first, so that is the effective default:
+
+```
+Sketch uses 556451 bytes (17%) of program storage space. Maximum is 3145728 bytes.
+```
+
+3 MB app + 9.9 MB FATFS out of the box. Confirmed by `arduino-cli board details` (checkmark on
+`app3M_fat9M_16MB`) and by the compile output. Corrected in `build-setup.md`.
+
+Generalisable rule: **never infer an Arduino board default from a base property.** The first entry
+of each `menu.*` block wins. Read `board details`, or just compile and look at the reported maximum.
+
+### Silicon confirmed by esptool, before any sketch ran
+
+```
+Chip type:          ESP32-S3 (QFN56) (revision v0.2)
+Features:           Wi-Fi, BT 5 (LE), Dual Core + LP Core, 240MHz, Embedded PSRAM 8MB (AP_3v3)
+Crystal frequency:  40MHz
+USB mode:           USB-Serial/JTAG
+```
+
+Settles three things without needing the validation sketch to run:
+
+- **8 MB embedded PSRAM** confirmed — consistent with the ESP32-S3**R8** part number and with the
+  OPI requirement.
+- **BT 5 (LE) is present.** The M5 spec page lists Wi-Fi only. BLE is available; Bluetooth Classic
+  is not (the S3 has no BR/EDR radio). The README correction stands.
+- Native **USB-Serial/JTAG**, no UART bridge chip — which is the root of the next problem.
+
+`esptool ... chip-id` or `... run` is a cheap way to read silicon facts on a board whose firmware
+will not boot. The MAC address is also printed there if you ever need it for BLE work.
+
+### The trap that cost the session: download mode is sticky and invisible
+
+**Symptom:** every `arduino-cli upload` succeeded and verified (`Hash of data verified`), the COM
+port was rock-stable across 24 polls over 12 s (so: no crash loop), and **serial returned exactly
+zero bytes** — through `pyserial`, through `arduino-cli monitor`, across multiple reflashes.
+
+It looks exactly like a broken sketch or a broken USB stack. It is neither.
+
+**Cause:** the board was sitting in **ROM download mode the whole time**, indicated by a
+**flashing green LED**. In that state:
+
+- Uploads work perfectly — that is the *point* of download mode. Success proves nothing.
+- The application never executes, so there is nothing to print.
+- The USB-Serial/JTAG device stays enumerated and stable, so port-presence checks look healthy.
+
+**What does not get you out** (all tried, all failed):
+
+| Attempt | Result |
+|---|---|
+| `arduino-cli upload` (ends with `Hard resetting via RTS pin...`) | back into download mode |
+| `esptool --after hard-reset run` | back into download mode |
+| pyserial DTR/RTS toggle (`capture.py --reset`) | **causes** it — see below |
+
+On a board with a CP210x/CH340 UART bridge, DTR/RTS drive EN and GPIO0 to produce a normal reset.
+On the ESP32-S3's **native USB-Serial/JTAG**, the same lines are interpreted by the on-chip bridge
+as a request to enter the ROM bootloader. So every "reset" over USB re-arms download mode.
+
+**The only reliable recovery is physical: short-press the power button.**
+
+### And the sting in the tail: opening the port is enough to cause it
+
+`serial.Serial(port, baud)` **asserts DTR and RTS as part of opening the port** — that is pyserial's
+default behaviour on Windows, not something you have to ask for. On a UART-bridge board it is
+harmless. Here it means *merely connecting a serial monitor re-arms download mode*, with no
+`--reset` flag involved.
+
+So the failure is self-sustaining: the board is in download mode, you attach a monitor to find out
+why it is silent, and attaching the monitor keeps it there.
+
+The fix is to build the port object unopened, clear both lines, and only then open it:
+
+```python
+ser = serial.Serial()          # NOT serial.Serial(port, baud) - that opens immediately
+ser.port = args.port
+ser.baudrate = args.baud
+ser.timeout = 0.2
+ser.dtr = False                # must be set BEFORE open()
+ser.rts = False
+ser.open()
+```
+
+`tools/capture.py` now does this. Note it only stops the tool *causing* the problem — it cannot get
+a board out of download mode once it is there. Nothing over USB can.
+
+Three things changed as a result:
+
+1. `tools/capture.py` clears DTR/RTS before opening, warns loudly on `--reset`, and its no-data
+   message names download mode and the flashing green LED as the first thing to check.
+2. Before concluding "the sketch is broken", **look at the LED**. Flashing green means the sketch
+   was never given a chance to run.
+3. Treat any USB serial tool as suspect until you know what it does to DTR/RTS on open. That
+   includes `arduino-cli monitor`, which also returned zero bytes here.
+
+### Method note
+
+The single most useful diagnostic was polling the COM port for 12 s to rule out a boot loop —
+a stable port plus zero bytes narrows the field to "app not running" or "app running, serial
+dead", which is a two-way split instead of an open-ended hunt. The screen state (or LED) then
+resolves it in one observation. Worth reaching for that pair early rather than reflashing again.
+
+### Resolution: the power button fixed it in one press
+
+A single short press of the red power button booted the app. The screen filled with the validation
+readout and serial started flowing immediately, with **no change to the sketch and no reflash**.
+The firmware had been correct since the first upload; only the boot state was wrong.
+
+Cost of this trap, honestly accounted: three reflashes, two failed reset strategies, one tool bug,
+and a boot-loop investigation — all of it avoidable by looking at the LED first.
+
+### What the first successful run settled
+
+Six of nine open questions closed. Full readout in `CLAUDE.md`; the ones that changed a
+documented assumption:
+
+| Was documented as | Reality |
+|---|---|
+| "466 x 466, centre (233, 233)" | **468 x 468, centre (234, 234)**, identical in all four rotations |
+| "PORT.A 5V is off by default" | **Already on** after `M5.begin()` — `getExtOutput()` = 1 |
+| "framebuffer ~438 KB" (predicted) | **446,104 bytes** total for `M5.begin()`, of which 438,048 is the framebuffer. Prediction held. |
+| "RTC probably ships as garbage, like the PaperS3's year 2077" | **Reads the correct real date and time.** No NTP needed for a sane timestamp. |
+
+And one new gotcha found by reading the numbers rather than the code:
+
+**`isCharging()` flickers.** Three samples seconds apart on a full battery gave `1`, `0`, `0` at
+4170/4164/4168 mV — charge-termination cycling at the top of the CV curve. It reads M5PM1 GPIO2
+with no filtering, so a charging icon bound straight to it will strobe. Debounce over 1-2 s.
+
+### Method note
+
+The single most useful diagnostic was polling the COM port for 12 s to rule out a boot loop —
+a stable port plus zero bytes narrows the field to "app not running" or "app running, serial
+dead", which is a two-way split instead of an open-ended hunt. **But the LED would have answered it
+faster.** On a board with a status LED and a documented boot-mode indication, read the physical
+state before instrumenting the software.
+
+### Interactive tests need the capture running first
+
+Two rounds of button and touch testing produced nothing, because the sketch prints events **as they
+happen** and the captures were started afterwards. Obvious in hindsight; easy to repeat.
+
+The fix that worked: start the capture as a **background task** with a 75 s window, then ask for the
+interaction. The user acts while the capture is live, and the transcript is waiting when it closes.
+
+The better fix, for next time: **latch state into the periodic summary** rather than only printing
+on the event — a button-press counter and a last-touch coordinate in the 5-second dump would have
+made all of this timing-independent. Worth building into the launcher's diagnostics screen.
+
+### Touch findings, and a bug the log exposed
+
+Touch works, and the thing that looked broken is not:
+
+- **The `x_max = y_max = 233` config does not clamp input.** Coordinates spanned x 24..452,
+  y 20..462 — the full panel. Accuracy is within a fingertip (the panel is ~10.5 px/mm, so a
+  fingertip is 80-100 px wide; the 5-20 px errors are noise by comparison). No calibration needed.
+- **Single touch confirmed** — `id` was 0 on all 2,942 samples.
+
+That sample count is itself the finding. **Four taps generated 2,942 log lines**, because the
+sketch tested `t.wasPressed() || t.isPressed()` and `isPressed()` is true on every loop iteration
+while the finger is down. Harmless in a diagnostic; **fatal in a shot counter**, where it would
+turn one press into hundreds of shots. Fixed in `validate.ino`.
+
+Rule going forward: **count discrete events with `wasPressed()`. Reserve `isPressed()` for
+drag and hold tracking.** Same applies to `M5.BtnA`/`BtnB`.
+
+### Buttons
+
+Left (thumb) = `BtnA` = G2 = KEYA/yellow. Right (forefinger) = `BtnB` = G1 = KEYB/blue.
+Presses logged 1:1 with no bounce or ghosting, so M5Unified's debounce needs no help.
+
+Note the page-cycling confusion this caused: `BtnB` cycles pages, so pressing it three times
+returns to where it started, and touches were being ignored because the device was not on the touch
+page. **Diagnostic UIs should show which page they are on in the serial output**, not just on
+screen.
+
+---
+
+## 2026-08-15 (later) — first launcher build
+
+`launcher/` compiled and ran first try: app framework, shot counter, stopwatch. 574 KB, 18% of the
+3 MB partition. But it shipped with a drawing bug that is worth recording because it is a whole
+*class* of bug on this display.
+
+### Overlapping rim bands: the flash erased the battery arc
+
+**Symptom:** registering a shot turned the whole rim green, then the bottom section of the rim
+blinked out and reappeared up to a second later.
+
+**Cause:** two independent rim elements were drawn in overlapping radial bands.
+
+| Element | Band as first written |
+|---|---|
+| Event flash ring | `R-18 .. R-2` |
+| Battery arc | `R-12 .. R-4` |
+
+The battery arc sat *inside* the flash band. Clearing the expired flash painted `COL_BG` over the
+whole band, taking the battery arc with it, and nothing redrew until the next full screen redraw.
+
+**Fix:** give each rim element a disjoint band, declared as named constants in `ui.h` rather than
+as magic numbers at each call site:
+
+```cpp
+constexpr int FLASH_R0 = R - 14, FLASH_R1 = R - 2;   // outer
+constexpr int BATT_R0  = R - 24, BATT_R1  = R - 18;  // inner, never overlapped
+```
+
+**Generalisable rule:** on a round display the rim is prime real estate and several unrelated
+indicators end up there. **Allocate radial bands centrally and never let two elements share one.**
+Anything that erases by repainting its own band will otherwise destroy its neighbours.
+
+### Full redraws wipe transient overlays
+
+Second, related bug in the same feature. The flash was drawn immediately (for instant feedback),
+but the app's `drawMain()` starts with `fillScreen()`, so a redraw triggered in the same loop
+iteration erased the flash before it was ever seen at full duration.
+
+**Fix:** transient overlays must be re-asserted at the END of every full redraw —
+`ui::flashRedraw()` is called last in each app's draw function, after the battery arc.
+
+The general shape: with a framebuffer panel there is no "overlay layer". Anything drawn outside the
+normal redraw path is one `fillScreen()` away from vanishing. Either fold it into the redraw, or
+re-apply it after.
+
+### A status indicator that is bright when nothing is wrong is a bug too
+
+The battery arc was `COL_SAVE` green at full charge — the same green the shot counter uses to
+confirm a save. It read as a permanent "shot registered" light. Now muted grey-blue when healthy,
+amber under 40%, red under 15%.
+
+**Rule:** indicators earn colour by demanding attention. Reserve the app's semantic colours
+(save green, goal red) for events, and keep ambient status desaturated.
