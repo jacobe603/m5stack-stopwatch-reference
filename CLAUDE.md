@@ -219,7 +219,8 @@ for the battery-runtime figures, which are still arithmetic rather than metered.
 | `display-api.md` | CO5300 + M5GFX: framebuffer model, round-screen geometry, touch, brightness |
 | `power-management.md` | M5PM1, battery, charge current, vibration motor, rails, runtime budget |
 | `audio.md` | ES8311 codec, speaker, microphone, I2S routing, `M5.Speaker` / `M5.Mic` |
-| `wireless.md` | Wi-Fi, BLE, SoftAP, NTP, and the UTC-in-RTC time model |
+| `wireless.md` | Wi-Fi, BLE overview, SoftAP, NTP, and the UTC-in-RTC time model |
+| `ble.md` | BLE in depth: GoPro control protocol, NimBLE 2.x, and the other target devices |
 | `shot-counter.md` | The goalie shot counter: requirements, input design, data model, roadmap |
 | `lessons-learned.md` | Running log of what actually bit us, and why |
 | `references.md` | Annotated links: official docs, datasheets, community projects |
@@ -243,7 +244,7 @@ auxiliary GPIO are deliberately out of scope for now.
 | RTC (RX8130CE) | `wireless.md` | Yes | Yes |
 | IMU (BMI270) | this file | Yes | Not yet |
 | Wi-Fi | `wireless.md` | Radio confirmed; app untested | Yes |
-| BLE | `wireless.md` | Radio confirmed; nothing built | No |
+| BLE | `ble.md` | Radio confirmed; GoPro app untested | Yes (GoPro) |
 | Speaker + AW8737A amp | `audio.md` | **No** | No |
 | Microphone | `audio.md` | **No** | No |
 | IO expander (M5IOE1) | `hardware-specs.md` | Indirectly | Via M5Unified |

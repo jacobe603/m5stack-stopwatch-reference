@@ -29,6 +29,7 @@ const App* const APPS[] = {
   &APP_SHOTCOUNTER,
   &APP_STOPWATCH,
   &APP_WIFI,
+  &APP_GOPRO,
   &APP_SETTINGS,
 };
 constexpr int APP_COUNT = sizeof(APPS) / sizeof(APPS[0]);
