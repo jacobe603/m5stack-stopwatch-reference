@@ -24,10 +24,10 @@ Real device captures, not mock-ups — the panel is a framebuffer in PSRAM, so t
 its own pixels back over USB ([`tools/screenshot.py`](tools/screenshot.py)). Corners are
 transparent because the round glass genuinely has none.
 
-| Launcher | Shot counter |
-|---|---|
-| ![Launcher](docs/img/launcher.png) | ![Shot counter](docs/img/shot-counter.png) |
-| Ring shows position in the app list; slide a finger around the rim to move through it | Saves, goals, save percentage and time of possession, all driven by two buttons and a flip |
+| Launcher | Shot counter | Stopwatch |
+|---|---|---|
+| ![Launcher](docs/img/launcher.png) | ![Shot counter](docs/img/shot-counter.png) | ![Stopwatch](docs/img/stopwatch.png) |
+| Ring shows position in the app list; slide a finger around the rim to move through it | Saves, goals, save percentage and time of possession, all driven by two buttons and a flip | Start/stop, lap, reset |
 
 | Claude buddy | Usage limits | Session logs |
 |---|---|---|
