@@ -171,6 +171,12 @@ void registerGatt() {
 void begin() {
   if (g_running) return;
   blecore::acquire();   // builds the GATT database if this is the first user
+
+  // A host may already be attached - see the same note in buddy.cpp. Without
+  // this, opening the keyboard app while something else already holds a link
+  // shows ADVERTISING forever and typeText() refuses to send.
+  g_connected = blecore::connCount() > 0;
+
   // Advertising is built centrally so the HID and Claude-buddy payloads share
   // one 31-byte budget instead of overwriting each other. See ble_core.h.
   g_running = true;
@@ -182,13 +188,17 @@ void end() {
   g_running = false;
   blecore::advertiseHid(false);
   g_connected = false;
-  // The stack only tears down when the LAST user releases it; blecore rebuilds
-  // these on the next acquire(). Null them so nothing can dereference a
-  // freed object in between.
-  g_input = nullptr;
-  g_hid = nullptr;
-  g_server = nullptr;
   blecore::release();
+
+  // Only forget these if the stack actually went down, since that is the only
+  // case where the next acquire() rebuilds them - acquire() returns early while
+  // another BLE user holds the stack up, running no builders at all. Nulling
+  // unconditionally left the keyboard unable to type after an off/on cycle.
+  if (!blecore::up()) {
+    g_input  = nullptr;
+    g_hid    = nullptr;
+    g_server = nullptr;
+  }
 }
 
 bool isRunning()   { return g_running; }

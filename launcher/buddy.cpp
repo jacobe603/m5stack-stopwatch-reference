@@ -277,7 +277,16 @@ void registerGatt() {
 void begin() {
   if (g_running) return;
   blecore::acquire();   // builds the GATT database if this is the first user
-  Serial.printf("buddy: advertising as '%s'\n", blecore::name());
+
+  // A central may ALREADY be attached. The stack outlives this app whenever
+  // another BLE user is holding it up, so starting does not imply starting from
+  // disconnected - and no onConnect will ever fire to correct it, because the
+  // connection already happened. Seed from the live link count instead, or the
+  // screen sits on ADVERTISING while a host is plainly connected.
+  g_connected = blecore::connCount() > 0;
+
+  Serial.printf("buddy: advertising as '%s'%s\n", blecore::name(),
+                g_connected ? " (a central is already attached)" : "");
   g_running = true;
   blecore::advertiseNus(true);
 }
@@ -288,10 +297,18 @@ void end() {
   blecore::advertiseNus(false);
   g_connected = false;
   g_hasPrompt = false;
-  g_tx = nullptr;
-  g_rx = nullptr;
-  g_svc = nullptr;
   blecore::release();
+
+  // Forget the characteristics ONLY if the stack actually went down, because
+  // that is the only case where the next acquire() rebuilds them. If another
+  // BLE user is still holding it up, acquire() returns early without running
+  // any builder - so nulling these unconditionally left the buddy permanently
+  // mute after an off/on cycle, with no way back short of a reboot.
+  if (!blecore::up()) {
+    g_tx  = nullptr;
+    g_rx  = nullptr;
+    g_svc = nullptr;
+  }
 }
 
 bool isRunning()   { return g_running; }

@@ -251,6 +251,18 @@ Through real Claude Code tool calls, not a synthetic probe:
 The deny path is the half that matters, and it genuinely blocks: Claude Code surfaced the
 `permissionDecisionReason` string and never executed the command.
 
+### Feed verified over the CLI bridge, 2026-08-16
+
+Re-run through real Claude Code `Bash` calls with the daemon as the peer. Allow and deny both
+behaved as above, and the `entries` feed rendered correctly on the device — newest at top, fading
+with age.
+
+**Not yet distinguished: the timeout marker.** `ask()` returns `None` both when the 45 s timeout
+expires *and* when the daemon has no BLE link, and both write the same `?` line. The two mean very
+different things — "you did not answer" versus "the device was never asked" — so a `?` in the feed
+is currently ambiguous. The daemon's own log does separate them, but the device cannot. Worth
+splitting into two markers if the feed is ever relied on rather than glanced at.
+
 Connection after the GATT fix: `connecting` -> `connected` in two seconds, **first attempt, zero
 characteristic-not-found errors**, against two failures before success beforehand.
 

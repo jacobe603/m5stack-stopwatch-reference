@@ -533,3 +533,24 @@ one**, from the outside and from the code.
 Worth doing periodically: re-read the spec you integrated against and diff it, field by field,
 against what you actually parse. Doing that here also produced an explicit list of what is skipped
 and why, which is more useful than the silence that preceded it.
+
+### State that only updates on events has to be seeded when you start listening
+
+Turning the buddy off and on left it showing `ADVERTISING` while a host was plainly connected.
+`end()` zeroed `g_connected` and `begin()` assumed it was starting from disconnected — but the
+connection had already happened, so **no `onConnect` would ever fire again to correct it**. The link
+count was sitting in `blecore` the whole time, unread.
+
+The general shape: an observer that subscribes *after* the fact sees only future transitions, so it
+must read current state once at subscribe time. Anything derived purely from edges is wrong until
+the next edge, and if the next edge never comes it is wrong forever.
+
+The same off/on cycle hid a worse one. `end()` nulled `g_tx`/`g_rx` on the reasoning that
+"blecore rebuilds these on the next acquire()" — true **only** when the stack actually went down.
+While another BLE user holds it up, `acquire()` returns at `if (g_refs++ > 0) return;` and runs no
+builders at all, so the characteristics were never rebuilt and the buddy went permanently mute with
+no recovery short of a reboot. `hid.cpp` had it identically.
+
+A comment that states a postcondition — "these get rebuilt" — is worth checking against the code
+that supposedly provides it. This one was accurate for the single-user case it was written in and
+silently false the moment a second BLE user existed.
