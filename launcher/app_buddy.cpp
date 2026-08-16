@@ -34,7 +34,34 @@
 
 namespace {
 
-enum Page : uint8_t { PAGE_STATUS = 0, PAGE_STATS, PAGE_FEED, PAGE_COUNT };
+enum Page : uint8_t { PAGE_STATUS = 0, PAGE_STATS, PAGE_LIMITS, PAGE_FEED, PAGE_COUNT };
+
+// Same thresholds the Claude Code status line uses, so the device and the
+// terminal never disagree about whether you are in trouble.
+uint16_t pctColour(int pct) {
+  if (pct >= 80) return ui::COL_GOAL;   // red
+  if (pct >= 50) return ui::COL_WARN;   // amber
+  return ui::COL_SAVE;                  // green
+}
+
+// "5d 14h", "2h 38m", "12m", "now", or "--" when unknown.
+void fmtRemain(long s, char* out, size_t n) {
+  if (s <  0) { snprintf(out, n, "--");  return; }
+  if (s == 0) { snprintf(out, n, "now"); return; }
+  const long d = s / 86400, h = (s % 86400) / 3600, m = (s % 3600) / 60;
+  if (d > 0)      snprintf(out, n, "%ldd %ldh", d, h);
+  else if (h > 0) snprintf(out, n, "%ldh %ldm", h, m);
+  else            snprintf(out, n, "%ldm", m);
+}
+
+// A ring gauge: full track, then `pct` of it filled clockwise from 12.
+void gauge(int r0, int r1, int pct, uint16_t colour) {
+  M5.Display.fillArc(ui::CX, ui::CY, r0, r1, 0, 360, 0x2124);
+  if (pct > 0) {
+    const int sweep = (pct >= 100) ? 360 : (pct * 360) / 100;
+    M5.Display.fillArc(ui::CX, ui::CY, r0, r1, -90, -90 + sweep, colour);
+  }
+}
 
 Page     g_page = PAGE_STATUS;
 bool     g_dirty = true;
@@ -117,18 +144,20 @@ void drawIdle() {
 
   if (conn && !stale) {
     // Sessions: the number worth seeing from across the desk.
+    // Font7 at size 2 is 96 px tall, so centred at 196 the digits occupy
+    // y 148..244 - everything below has to clear 244, not start at it.
     char big[16];
     snprintf(big, sizeof(big), "%d", s.total);
     ui::bigNumber(big, 196, ui::COL_TEXT, 2);
-    ui::text("SESSIONS", 244, ui::COL_DIM, &fonts::Font2, 1);
+    ui::text("SESSIONS", 260, ui::COL_DIM, &fonts::Font2, 1);
 
     char counts[40];
     snprintf(counts, sizeof(counts), "%d running   %d waiting",
              s.running, s.waiting);
-    ui::text(counts, 274, s.waiting > 0 ? ui::COL_WARN : ui::COL_DIM,
+    ui::text(counts, 288, s.waiting > 0 ? ui::COL_WARN : ui::COL_DIM,
              &fonts::Font2, 1);
 
-    if (s.msg[0]) ui::text(s.msg, 306, ui::COL_ACCENT, &fonts::Font2, 1);
+    if (s.msg[0]) ui::text(s.msg, 318, ui::COL_ACCENT, &fonts::Font2, 1);
 
     if (s.tokensToday > 0) {
       char tok[40];
@@ -137,7 +166,7 @@ void drawIdle() {
       } else {
         snprintf(tok, sizeof(tok), "%ld tokens today", s.tokensToday);
       }
-      ui::text(tok, 338, ui::COL_DIM, &fonts::Font2, 1);
+      ui::text(tok, 348, ui::COL_DIM, &fonts::Font2, 1);
     }
   } else {
     ui::text("Claude desktop:", 214, 0x39C7, &fonts::Font2, 1);
@@ -178,9 +207,10 @@ void drawStats() {
     ui::bigNumber("---", 176, 0x39C7, 2);
   }
 
+  // Digits at 176, size 2 = y 128..224; clear them by 8 px like the others.
   char label[40];
   snprintf(label, sizeof(label), "%s OUTPUT TOKENS TODAY", unit);
-  ui::text(label, 232, ui::COL_TEXT, &fonts::Font2, 1);
+  ui::text(label, 240, ui::COL_TEXT, &fonts::Font2, 1);
 
   M5.Display.drawFastHLine(ui::CX - 110, 262, 220, 0x2104);
 
@@ -193,6 +223,85 @@ void drawStats() {
 
   // The honest caveat, on screen rather than only in the docs.
   ui::text("output only - not a quota", 358, 0x39C7, &fonts::Font2, 1);
+  ui::text("RIGHT  NEXT", 392, 0x39C7, &fonts::Font2, 1);
+
+  ui::batteryArc();
+  ui::flashRedraw();
+  M5.Display.endWrite();
+}
+
+// Subscription rate limits — the only page that shows a real quota rather
+// than an activity count. Two concentric rings, which is what a circular
+// display is actually good for: outer is the 7-day window, inner the 5-hour.
+//
+// The gauge bands sit inside the battery arc (BATT_R0 = R-24) and the flash
+// ring (FLASH_R0 = R-14) rather than overlapping them — the same disjoint-
+// bands rule that ui.h documents, learned when a flash erased the battery.
+void drawLimits() {
+  M5.Display.startWrite();
+  ui::clear();
+
+  const buddy::Snapshot& s = buddy::snapshot();
+
+  ui::text("USAGE LIMITS", 96, ui::COL_DIM, &fonts::Font2, 1);
+
+  if (s.h5Pct < 0 && s.d7Pct < 0) {
+    // Say why rather than showing 0% — a zeroed gauge reads as "plenty left",
+    // which is the one wrong impression to give about a quota.
+    ui::text("no data", 186, ui::COL_WARN, &fonts::Font4, 1);
+    ui::text("needs the CLI bridge and", 238, 0x39C7, &fonts::Font2, 1);
+    ui::text("a subscription session", 260, 0x39C7, &fonts::Font2, 1);
+    ui::text("no API exposes these", 292, 0x39C7, &fonts::Font2, 1);
+    ui::text("RIGHT  NEXT", 392, 0x39C7, &fonts::Font2, 1);
+    ui::batteryArc();
+    ui::flashRedraw();
+    M5.Display.endWrite();
+    return;
+  }
+
+  // Keep counting down between heartbeats, from local elapsed time rather
+  // than the RTC — the host already resolved these to seconds-remaining.
+  const long since = (long)((millis() - s.limitsAt) / 1000);
+  const long h5 = (s.h5In >= 0) ? ((s.h5In > since) ? s.h5In - since : 0) : -1;
+  const long d7 = (s.d7In >= 0) ? ((s.d7In > since) ? s.d7In - since : 0) : -1;
+
+  // The status line only writes while a Claude Code session is rendering, so
+  // an idle machine freezes these numbers. Grey them and say so rather than
+  // letting a stale percentage look live.
+  const bool stale = (s.limitsAge + since) > 900;
+
+  const uint16_t c5 = stale ? ui::COL_DIM : pctColour(s.h5Pct);
+  const uint16_t c7 = stale ? ui::COL_DIM : pctColour(s.d7Pct);
+
+  gauge(190, 204, s.d7Pct, c7);   // outer ring: 7-day
+  gauge(170, 184, s.h5Pct, c5);   // inner ring: 5-hour
+
+  char buf[32], rem[16];
+
+  // Font7 is 48 px, so size 2 spans 96 px: centred at 168 the digits occupy
+  // y 120..216. Everything below clears that, with the label at 232 leaving
+  // 8 px of air under the glyphs.
+  snprintf(buf, sizeof(buf), "%d", s.h5Pct);
+  ui::bigNumber(buf, 168, c5, 2);
+  ui::text("% OF 5-HOUR USED", 232, ui::COL_TEXT, &fonts::Font2, 1);
+
+  fmtRemain(h5, rem, sizeof(rem));
+  snprintf(buf, sizeof(buf), "resets in %s", rem);
+  ui::text(buf, 258, ui::COL_DIM, &fonts::Font2, 1);
+
+  M5.Display.drawFastHLine(ui::CX - 90, 280, 180, 0x2104);
+
+  snprintf(buf, sizeof(buf), "7-DAY  %d%%", s.d7Pct);
+  ui::text(buf, 306, c7, &fonts::Font4, 1);
+
+  fmtRemain(d7, rem, sizeof(rem));
+  snprintf(buf, sizeof(buf), "resets in %s", rem);
+  ui::text(buf, 336, ui::COL_DIM, &fonts::Font2, 1);
+
+  if (stale) {
+    ui::text("STALE - no live session", 364, ui::COL_WARN, &fonts::Font2, 1);
+  }
+
   ui::text("RIGHT  NEXT", 392, 0x39C7, &fonts::Font2, 1);
 
   ui::batteryArc();
@@ -299,10 +408,11 @@ void onLoop() {
   // 2 Hz idle: the desktop only sends a keepalive every 10 s, so there is
   // nothing to gain from redrawing faster.
   if (g_dirty || millis() - g_lastDraw >= 500) {
-    if (prompt)                    drawPrompt();
-    else if (g_page == PAGE_STATS) drawStats();
-    else if (g_page == PAGE_FEED)  drawFeed();
-    else                           drawIdle();
+    if (prompt)                     drawPrompt();
+    else if (g_page == PAGE_STATS)  drawStats();
+    else if (g_page == PAGE_LIMITS) drawLimits();
+    else if (g_page == PAGE_FEED)   drawFeed();
+    else                            drawIdle();
     g_dirty = false;
     g_lastDraw = millis();
   }

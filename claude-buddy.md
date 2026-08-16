@@ -120,6 +120,47 @@ without reading any of them. The feed is replaced only when `entries` is actuall
 snapshot: a keepalive that omits the key leaves the last known lines up rather than blanking the
 page every 10 s.
 
+### Subscription rate limits — not in the protocol, but reachable
+
+The 5-hour and 7-day windows **are** on the device (the `USAGE LIMITS` page), and they do not come
+from this protocol. Where they come from is worth writing down, because it is not obvious and there
+is no API for it:
+
+| Source | Has quota? |
+|---|---|
+| This BLE protocol | **No.** Verified field by field against `REFERENCE.md`. |
+| Messages API `usage` | No — per-request token counts. |
+| Admin API usage report | No — organization *API* spend, not a subscription window. |
+| `~/.claude/stats-cache.json` | No — daily activity and token totals, no quota field. |
+| **The statusLine JSON payload** | **Yes.** |
+
+Claude Code pipes a JSON object to a `statusLine` command on stdin, and for Claude.ai subscription
+sessions it carries:
+
+```json
+"rate_limits": {
+  "five_hour": { "used_percentage": 14.0, "resets_at": 1786906200 },
+  "seven_day": { "used_percentage": 4,    "resets_at": 1787382000 }
+}
+```
+
+Absent entirely on API-key sessions. The chain to the device is therefore:
+
+```
+statusline script  ->  ~/.claude/rate-limits.json  ->  claude_cli_bridge.py  ->  BLE "limits"
+```
+
+Three design points, each of which is the reason it works:
+
+- **The script writes a file rather than POSTing.** It runs on *every prompt render*; a network call
+  there would put the daemon's availability on the critical path of drawing the user's prompt.
+  Temp-then-move, so a reader cannot catch a half-written file.
+- **The daemon resolves `resets_at` into seconds-remaining**, because the host's clock is the one
+  that agrees with the server's window. The device counts down locally from receipt and never needs
+  its own RTC to be right.
+- **Staleness is shown, not hidden.** The status line only runs while a session is rendering, so an
+  idle machine freezes these numbers. Past 15 minutes the page greys out and says so.
+
 ### There are no usage limits in this protocol
 
 Worth stating plainly, because it is the obvious thing to want from a desk display. The snapshot

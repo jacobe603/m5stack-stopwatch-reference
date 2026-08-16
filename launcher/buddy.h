@@ -65,6 +65,21 @@ struct Snapshot {
   char msg[64]     = "";  // one-line summary, sized for a small display
   int  feedN       = 0;   // entries actually held
   char feed[FEED_MAX][FEED_CHARS] = {};
+
+  // --- Subscription rate limits: the 5-hour and 7-day windows -------------
+  // From the CLI bridge ONLY. The desktop protocol carries no quota data,
+  // and no API exposes these - Claude Code surfaces them only in the JSON it
+  // pipes to a statusLine command, which the statusline script exports and
+  // tools/claude_cli_bridge.py forwards. See claude-buddy.md.
+  //
+  // -1 means unknown, so the screen can say so instead of implying a full
+  // quota. The countdowns are seconds-remaining AS OF `limitsAt`, resolved
+  // host-side: the device counts down locally from receipt and never needs
+  // its own clock to be correct for these to read right.
+  int      h5Pct = -1, d7Pct = -1;
+  long     h5In  = -1, d7In  = -1;
+  long     limitsAge = -1;   // how old the host's reading already was
+  uint32_t limitsAt  = 0;    // millis() at receipt
 };
 
 const Snapshot& snapshot();

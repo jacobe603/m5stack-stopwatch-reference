@@ -185,8 +185,19 @@ Design rules, each of which was a bug first:
   the counts look like they reset mid-game to anything plotting them.
 
 Download is over Wi-Fi — the `SESSION LOGS` app (`app_logs.cpp`) joins the network in `config.h`,
-serves a file index on port 80, and shows its IP on screen. Read-only on purpose: the one
-irreversible thing it could offer is destroying a game that has not been exported yet.
+serves a file index on port 80, and shows its IP on screen.
+
+Deleting is possible but deliberately awkward: the index links to a **confirm page** rather than
+firing a delete, that page is server-rendered rather than a JavaScript dialog (so it works with
+scripting off, and no single click anywhere can destroy a game), it offers the download link before
+the delete button, and the delete itself is **POST-only** so a link prefetcher cannot trigger it.
+Storage is not the reason to delete — a session is a few KB against a 9.9 MB partition, which is
+over a thousand games.
+
+One consequence worth knowing: deleting the **active** session's file mid-game leaves the shot
+counter holding a path to a file that no longer exists, and `FILE_APPEND` on a missing file silently
+*creates* it. `logfile::append()` therefore re-writes the header row when it finds the file gone,
+rather than continuing into a CSV whose columns are unnamed.
 
 On boot, if NVS says a session was running, offer **Resume / Discard** rather than silently
 starting fresh. A double-press of the power button mid-game must not cost the count.

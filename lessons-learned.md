@@ -13,7 +13,7 @@ the narrative and the dead ends, which is what saves time on the next attempt.
 | Thing | Where it actually was |
 |---|---|
 | `arduino-cli` 1.5.2-rc.1 | `C:\Program Files\Arduino CLI\arduino-cli.exe` — **installed but not on PATH** |
-| Sketchbook / libraries | `C:\Users\jacob\OneDrive\Documents\Arduino` — **OneDrive-redirected**, so plain `Documents\Arduino` does not exist |
+| Sketchbook / libraries | `%USERPROFILE%\OneDrive\Documents\Arduino` — **OneDrive-redirected**, so plain `Documents\Arduino` does not exist |
 | m5stack:esp32 3.3.8 | `%LOCALAPPDATA%\Arduino15\packages\m5stack\hardware\esp32\3.3.8` |
 | M5Unified 0.2.19 / M5GFX 0.2.26 | already installed, both latest |
 | esptool 5.2.0 | `%LOCALAPPDATA%\Arduino15\packages\m5stack\tools\esptool_py\5.2.0\esptool.exe` |
@@ -533,6 +533,36 @@ one**, from the outside and from the code.
 Worth doing periodically: re-read the spec you integrated against and diff it, field by field,
 against what you actually parse. Doing that here also produced an explicit list of what is skipped
 and why, which is more useful than the silence that preceded it.
+
+### The framebuffer is big-endian, and decoding it wrong looks fine
+
+The first screenshot came back as a perfectly clean, perfectly plausible
+image — correct layout, correct text, sharp edges — with the colours wrong.
+The launcher's selected ring segment rendered **red** when it is drawn in
+`COL_SAVE` (green), and the near-black unlit segments rendered **green**.
+
+Byte-swap the constants and it falls out immediately:
+
+| Drawn | As bytes | Read little-endian | Renders as |
+|---|---|---|---|
+| `0x07E0` green | `E0 07` | `0xE007` | red |
+| `0x2104` near-black | `04 21` | `0x0421` | green |
+
+**M5GFX keeps the framebuffer in the byte order the CO5300 wants over QSPI —
+big-endian — and `readRect()` hands it back unchanged.** Nothing in the API
+says so, and nothing fails if you get it wrong.
+
+That is the part worth remembering: a channel-order bug does not crash, does
+not warn, and does not look corrupted. It produces a *believable* picture.
+Had the first capture been of a mostly-white screen, or of anything without a
+known-colour element in it, it would have shipped. It was caught only because
+the launcher happens to draw one segment in a colour the code names out loud,
+so the expected value was checkable rather than a matter of taste.
+
+The fix was not to hardcode the swap: the device now **names the pixel order
+on the wire** (`SCREENSHOT 468 468 rgb565be`) and the host decodes what it is
+told, the same reason the header carries the dimensions rather than assuming
+468 x 468 — a number this repo has already had to correct once.
 
 ### State that only updates on events has to be seeded when you start listening
 

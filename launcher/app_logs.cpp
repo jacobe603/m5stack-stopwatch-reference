@@ -5,8 +5,14 @@
 // away. This is the "sync the counts to the video" path: the GoPro HiLights
 // give you jump points, and these files say what each one was.
 //
-// Read-only on purpose. There is no delete button, because the one irreversible
-// thing this app could offer is destroying a game you have not exported yet.
+// Deleting is possible but deliberately two-step. The index links to a
+// confirm page rather than firing a delete, that page is server-rendered
+// rather than a JavaScript dialog (so it works with scripting off and no
+// single click anywhere can destroy anything), and it offers the download
+// link before the delete button - the moment before deleting is exactly when
+// you discover you never saved it. The one irreversible thing this app can do
+// is destroy a game you never exported, so it takes two deliberate clicks and
+// shows you what you are about to lose.
 //
 // Controls:
 //   BtnA (left / thumb)   click -> connect and serve
@@ -66,22 +72,45 @@ void setStage(Stage s, const char* detail = "") {
 
 // --- Web server ------------------------------------------------------------
 
-void handleIndex() {
-  String html = F(
+// Shared page chrome, so the confirm page cannot drift from the index.
+String pageHead(const char* title) {
+  String h = F(
       "<!doctype html><meta charset=utf-8>"
       "<meta name=viewport content='width=device-width,initial-scale=1'>"
-      "<title>StopWatch session logs</title><style>"
+      "<title>");
+  h += title;
+  h += F(
+      "</title><style>"
       "body{font-family:system-ui,-apple-system,sans-serif;margin:2rem auto;max-width:44rem;"
       "background:#111;color:#eee;line-height:1.5}"
       "h1{font-size:1.4rem;margin:0 0 .25rem}p{color:#999;margin:.25rem 0 1.5rem}"
       "table{border-collapse:collapse;width:100%}"
       "td,th{text-align:left;padding:.45rem .75rem .45rem 0;border-bottom:1px solid #282828}"
       "th{color:#888;font-weight:600;font-size:.85rem}"
-      "a{color:#5cc8ff}code{color:#aaa}</style>"
+      "a{color:#5cc8ff}code{color:#aaa}.del{color:#ff7a6b;font-size:.85rem}"
+      "button{background:#c0392b;color:#fff;border:0;padding:.6rem 1.1rem;"
+      "border-radius:4px;font-size:1rem;cursor:pointer}"
+      "</style>");
+  return h;
+}
+
+// A log filename is a bare name in the root - no separators, no traversal.
+// Everything the device writes matches this, so anything that does not is
+// not ours to serve or delete.
+bool safeLogName(const String& n) {
+  if (n.length() == 0 || n.length() > 48) return false;
+  if (n.indexOf('/') >= 0 || n.indexOf('\\') >= 0) return false;
+  if (n.indexOf("..") >= 0) return false;
+  return true;
+}
+
+void handleIndex() {
+  String html = pageHead("StopWatch session logs");
+  html += F(
       "<h1>Session logs</h1>"
       "<p>One CSV per session. Columns: <code>utc, local, session_clock, session_ms, "
       "goalie, event, saves, goals, poss_us_ms, poss_them_ms</code></p>"
-      "<table><tr><th>File<th>Size</tr>");
+      "<table><tr><th>File<th>Size<th></tr>");
 
   File dir = FFat.open("/");
   int n = 0;
@@ -96,7 +125,9 @@ void handleIndex() {
         html += nm;
         html += "</a><td>";
         html += String((unsigned)f.size());
-        html += " B</tr>";
+        html += " B<td><a class=del href=\"/confirm?f=";
+        html += nm;
+        html += "\">delete</a></tr>";
         n++;
       }
       f.close();
@@ -107,6 +138,56 @@ void handleIndex() {
   html += "</table>";
   if (n == 0) html += F("<p>No sessions recorded yet.</p>");
   g_server.send(200, "text/html", html);
+}
+
+// Deletion is two steps on purpose, and the confirm step is a separate page
+// rather than a JavaScript dialog: it works with scripting disabled, and it
+// means no single click anywhere can destroy a game. The page also offers the
+// download link, because the moment before deleting is exactly when you find
+// out you never saved it.
+void handleConfirm() {
+  const String name = g_server.arg("f");
+  if (!safeLogName(name)) { g_server.send(400, "text/plain", "bad name"); return; }
+
+  const String path = "/" + name;
+  if (!FFat.exists(path)) { g_server.send(404, "text/plain", "not found"); return; }
+
+  unsigned size = 0;
+  File f = FFat.open(path, FILE_READ);
+  if (f) { size = (unsigned)f.size(); f.close(); }
+
+  String html = pageHead("Delete session?");
+  html += F("<h1>Delete this session?</h1><p><code>");
+  html += name;
+  html += F("</code> &middot; ");
+  html += String(size);
+  html += F(" bytes</p><p>This cannot be undone. If you have not saved it yet, <a href=\"/");
+  html += name;
+  html += F("\">download it first</a>.</p>"
+            "<form method=\"post\" action=\"/delete\">"
+            "<input type=\"hidden\" name=\"f\" value=\"");
+  html += name;
+  html += F("\"><button type=\"submit\">Delete permanently</button></form>"
+            "<p><a href=\"/\">Cancel</a></p>");
+  g_server.send(200, "text/html", html);
+}
+
+// POST only. A destructive action behind GET can be fired by a link
+// prefetcher or anything else that walks the page.
+void handleDelete() {
+  const String name = g_server.arg("f");
+  if (!safeLogName(name)) { g_server.send(400, "text/plain", "bad name"); return; }
+
+  const String path = "/" + name;
+  if (!FFat.exists(path)) { g_server.send(404, "text/plain", "not found"); return; }
+
+  const bool ok = FFat.remove(path);
+  Serial.printf("logs: delete %s -> %s\n", path.c_str(), ok ? "ok" : "FAILED");
+  if (!ok) { g_server.send(500, "text/plain", "delete failed"); return; }
+
+  g_dirty = true;   // the stored-session count on screen just changed
+  g_server.sendHeader("Location", "/");
+  g_server.send(303, "text/plain", "deleted");
 }
 
 void handleFile() {
@@ -138,6 +219,9 @@ void handleFile() {
 
 void serverUp() {
   g_server.on("/", handleIndex);
+  g_server.on("/confirm", HTTP_GET, handleConfirm);
+  g_server.on("/delete", HTTP_POST, handleDelete);
+  // Registered routes match first; anything else is treated as a file name.
   g_server.onNotFound(handleFile);
   g_server.begin();
   g_serverUp = true;

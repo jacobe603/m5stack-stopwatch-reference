@@ -72,7 +72,7 @@ Annotated. Checked **2026-08-15**.
 
 | Thing | Path |
 |---|---|
-| Arduino data dir | `C:\Users\jacob\AppData\Local\Arduino15` |
+| Arduino data dir | `%LOCALAPPDATA%\Arduino15` |
 | m5stack:esp32 core 3.3.8 | `...\Arduino15\packages\m5stack\hardware\esp32\3.3.8` |
 | `boards.txt` StopWatch block | line ~7992 of that core's `boards.txt` |
 | Variant header | `...\3.3.8\variants\m5stack_stopwatch\pins_arduino.h` |

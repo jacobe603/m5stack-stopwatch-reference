@@ -4,11 +4,35 @@ Hardware-verified development reference and a working multi-app firmware for the
 StopWatch (SKU C152)** — an ESP32-S3R8 with a 1.75" round 466x466 AMOLED (CO5300 over QSPI), two
 programmable buttons, touch, IMU, RTC, audio in/out, a vibration motor and a 450 mAh battery.
 
-Every fact here was checked against a real device. That mattered — the official documentation is
-wrong or misleading on several points, listed further down.
+**This repo exists for two audiences.** If you have one of these devices and want to build something
+on it, the reference files below save you the week we spent finding out which parts of the official
+documentation are wrong. If you want to develop firmware *with an LLM*, the way this repo is
+organised is the point as much as its contents — see
+[`llm-development.md`](llm-development.md).
 
-The application this exists for is a **hockey goalie shot counter**
-([`shot-counter.md`](shot-counter.md)); the launcher grew around it.
+Every fact here was checked against a real device, and anything that wasn't is labelled
+**UNVERIFIED** rather than quietly asserted. That distinction did real work: the official
+documentation is wrong or misleading on several points, listed further down, and the display is a
+different size than its own datasheet says.
+
+The application this grew around is a **hockey goalie shot counter**
+([`shot-counter.md`](shot-counter.md)).
+
+## What it looks like
+
+Real device captures, not mock-ups — the panel is a framebuffer in PSRAM, so the firmware can read
+its own pixels back over USB ([`tools/screenshot.py`](tools/screenshot.py)). Corners are
+transparent because the round glass genuinely has none.
+
+| Launcher | Shot counter |
+|---|---|
+| ![Launcher](docs/img/launcher.png) | ![Shot counter](docs/img/shot-counter.png) |
+| Ring shows position in the app list; slide a finger around the rim to move through it | Saves, goals, save percentage and time of possession, all driven by two buttons and a flip |
+
+| Claude buddy | Usage limits | Session logs |
+|---|---|---|
+| ![Claude buddy](docs/img/claude-buddy.png) | ![Usage limits](docs/img/usage-limits.png) | ![Session logs](docs/img/session-logs.png) |
+| Live Claude session state over BLE | 5-hour and 7-day subscription windows | CSV export over Wi-Fi |
 
 ## Apps
 
@@ -69,27 +93,30 @@ board. Items marked **UNVERIFIED** are the ones most likely to be wrong.
 
 ## Quick start
 
-The toolchain is already set up on this machine — `arduino-cli` 1.5.2-rc.1, m5stack:esp32 3.3.8,
-M5Unified 0.2.19, M5GFX 0.2.26. The only snag is that `arduino-cli.exe` lives in
-`C:\Program Files\Arduino CLI` and is **not on PATH**:
-
-```powershell
-$env:PATH = "C:\Program Files\Arduino CLI;$env:PATH"
-
-arduino-cli compile --fqbn m5stack:esp32:m5stack_stopwatch validate
-arduino-cli upload  --fqbn m5stack:esp32:m5stack_stopwatch -p COM5 validate
-arduino-cli monitor -p COM5 -c baudrate=115200
-```
-
-On a fresh machine, the setup is:
-
 ```bash
 arduino-cli config add board_manager.additional_urls \
   https://static-cdn.m5stack.com/resource/arduino/package_m5stack_index.json
 arduino-cli core update-index
 arduino-cli core install m5stack:esp32
 arduino-cli lib install M5Unified          # pulls M5GFX automatically
+arduino-cli lib install NimBLE-Arduino     # only needed for launcher/
+arduino-cli lib install ArduinoJson        # only needed for launcher/
 ```
+
+**Run [`validate/`](validate/) first on a new device.** It prints a full hardware readout and is how
+every "verified" claim in this repo was established — if your numbers differ from the ones below,
+trust yours and tell us.
+
+```bash
+arduino-cli compile --fqbn m5stack:esp32:m5stack_stopwatch --build-path .build validate
+arduino-cli upload  --fqbn m5stack:esp32:m5stack_stopwatch -p COM5 validate
+python tools/capture.py --port COM5 --seconds 20
+```
+
+Replace `COM5` with whatever `arduino-cli board list` reports. Use
+[`tools/capture.py`](tools/capture.py) rather than `arduino-cli monitor` — see the serial trap
+below. Pass `--build-path` to keep a warm build cache: a cold build of `launcher/` takes about
+450 s, an incremental one about 40 s.
 
 **FQBN:** `m5stack:esp32:m5stack_stopwatch` (board menu name `M5StopWatch`) — present in core
 3.3.8, and **not** in the stock Espressif core.
@@ -100,7 +127,15 @@ arduino-cli lib install M5Unified          # pulls M5GFX automatically
 **Download mode:** hold the power button ~2 s until the internal green LED lights, then release.
 The device enumerates as `VID_303A&PID_1001` (Espressif USB-Serial/JTAG) — on this machine, COM5.
 
-## Four things that will cost you an evening
+## Five things that will cost you an evening
+
+**Opening the serial port can silently stop the board.** This is the one that cost the most time.
+The ESP32-S3 provides its own USB-Serial/JTAG, and on it DTR/RTS are interpreted as *enter the ROM
+bootloader* — not as a reset. pyserial asserts both when it opens a port, so **attaching a monitor
+is enough to park the device in download mode**, where uploads still succeed and verify, the COM
+port stays rock-stable, and the sketch never runs. It looks exactly like broken firmware. Look for
+a **flashing green LED**; the only way out is a **short press of the power button** — nothing sent
+over USB will do it. `tools/capture.py` clears both lines before opening so it cannot cause this.
 
 **PSRAM must be OPI.** M5GFX compiles the entire StopWatch display and touch setup inside
 `#if defined(CONFIG_SPIRAM_MODE_OCT)`. Get it wrong and the board boots, autodetects, logs
@@ -147,7 +182,10 @@ Lay out radially from **(234, 234)**.
 | [`references.md`](references.md) | Annotated links: official docs, datasheets, community projects |
 | [`launcher/`](launcher/) | **The application** — app shell, shot counter, stopwatch, GoPro, Wi-Fi, settings |
 | [`validate/`](validate/) | Hardware validation sketch — **run this first on a new device** |
+| [`llm-development.md`](llm-development.md) | **How this repo is built for LLM-assisted firmware work**, and why |
 | [`tools/capture.py`](tools/capture.py) | Bounded serial capture that does not trip download mode, and survives a reset |
+| [`tools/screenshot.py`](tools/screenshot.py) | Pulls the panel's framebuffer over USB and writes a PNG — real pixels, no camera |
+| [`tools/claude_cli_bridge.py`](tools/claude_cli_bridge.py) | Bridges Claude Code CLI permission prompts to the device over BLE |
 | [`docs/`](docs/) | Official C152 datasheet PDF |
 
 ## The shot counter, in one paragraph

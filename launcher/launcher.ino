@@ -74,6 +74,81 @@ bool navChordActive() {
   return M5.BtnA.isPressed() && M5.BtnB.isPressed();
 }
 
+// --- Screenshots ------------------------------------------------------------
+// Dump the panel's framebuffer over USB serial on request, so any screen can
+// be captured as real pixels without a camera.
+//
+// Serial rather than the Wi-Fi server on purpose: that server only runs while
+// the SESSION LOGS app is open, so it could only ever photograph itself. This
+// runs from the launcher loop and therefore works on every screen, in every
+// app, with the radio off.
+//
+// Throughput is fine despite the nominal 115200: this board's Serial is the
+// ESP32-S3's native USB-Serial/JTAG, where the baud rate is ignored and the
+// link runs at USB full speed. 438 KB moves in about a second.
+
+void sendScreenshot() {
+  const int w = M5.Display.width(), h = M5.Display.height();
+  // Header first so the host knows the geometry and pixel order rather than
+  // hard-coding 468x468 - the panel dimensions are a hardware fact this repo
+  // has already had to correct once.
+  //
+  // BIG-endian, verified by capture: M5GFX keeps the framebuffer in the byte
+  // order the CO5300 wants over QSPI, and readRect() hands it back unchanged.
+  // Decoding it as little-endian is not obviously broken - it produces a
+  // plausible image with wrong colours (green reads as red), which is worse
+  // than a crash. The format is named on the wire so the host never guesses.
+  // Snapshot the WHOLE framebuffer before sending any of it.
+  //
+  // Reading row-by-row straight to the wire takes ~1.6 s, and anything that
+  // repaints inside that window tears the image: the usage-limits page,
+  // which redraws its arcs twice a second, came out with the top half from
+  // one frame and the bottom half from the next - 43,000 pixels different
+  // between two consecutive captures of a screen that looked static.
+  //
+  // The copy is 438 KB out of ~7.9 MB free PSRAM and completes in
+  // milliseconds, so nothing can change underneath it.
+  const size_t px = (size_t)w * h;
+  uint16_t* fb = (uint16_t*)ps_malloc(px * sizeof(uint16_t));
+  if (!fb) {
+    Serial.println("SCREENSHOT ERR nomem");
+    return;
+  }
+  M5.Display.readRect(0, 0, w, h, fb);
+
+  Serial.printf("SCREENSHOT %d %d rgb565be\n", w, h);
+  const uint8_t* p = (const uint8_t*)fb;
+  size_t left = px * sizeof(uint16_t);
+  while (left) {
+    const size_t n = (left > 1024) ? 1024 : left;
+    Serial.write(p, n);
+    p += n;
+    left -= n;
+  }
+  Serial.flush();
+  free(fb);
+}
+
+// Reads a line and fires on the exact token. A distinctive word rather than a
+// single byte so line noise or a stray keypress in a terminal cannot dump
+// 438 KB into the middle of someone's log capture.
+void serviceScreenshot() {
+  static char buf[16];
+  static uint8_t n = 0;
+  while (Serial.available()) {
+    const char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      buf[n] = '\0';
+      if (strcmp(buf, "SCREENSHOT") == 0) sendScreenshot();
+      n = 0;
+    } else if (n < sizeof(buf) - 1) {
+      buf[n++] = c;
+    } else {
+      n = 0;   // overlong - cannot be our token, resync on the next newline
+    }
+  }
+}
+
 // --- Rim dial ---------------------------------------------------------------
 // The position ring doubles as the control that drives it. A finger anywhere on
 // the outer band selects the app whose segment it is over, so sliding around
@@ -261,6 +336,7 @@ void loop() {
   M5.update();
   ui::buzzService();
   ui::flashService();
+  serviceScreenshot();   // works in every app; see tools/screenshot.py
 
   // GoPro keep-alive and auto-reconnect run here rather than inside an app,
   // so the link survives switching apps and the shot counter never has to

@@ -191,6 +191,19 @@ void handleLine(const String& line) {
     g_snap.feedN = n;
   }
 
+  // Rate limits. Only the CLI bridge sends these; a desktop snapshot simply
+  // omits the key, which leaves the last known values in place rather than
+  // wiping them to "unknown" every heartbeat.
+  if (doc["limits"].is<JsonObjectConst>()) {
+    JsonObjectConst L = doc["limits"];
+    g_snap.h5Pct     = L["h5_pct"] | -1;
+    g_snap.d7Pct     = L["d7_pct"] | -1;
+    g_snap.h5In      = L["h5_in"]  | -1L;
+    g_snap.d7In      = L["d7_in"]  | -1L;
+    g_snap.limitsAge = L["age"]    | -1L;
+    g_snap.limitsAt  = millis();
+  }
+
   // `prompt` is present only while a permission decision is needed.
   if (doc["prompt"].is<JsonObjectConst>()) {
     JsonObjectConst p = doc["prompt"];

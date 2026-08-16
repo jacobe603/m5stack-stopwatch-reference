@@ -11,13 +11,13 @@ audio, battery and the vibration motor all work through one API.
 | Tool | Status |
 |---|---|
 | `arduino-cli` | **1.5.2-rc.1**, installed at `C:\Program Files\Arduino CLI\arduino-cli.exe` — **not on PATH** |
-| m5stack:esp32 core | **3.3.8** (latest) at `C:\Users\jacob\AppData\Local\Arduino15\packages\m5stack\hardware\esp32\3.3.8` |
-| M5Stack board manager URL | already in `C:\Users\jacob\AppData\Local\Arduino15\arduino-cli.yaml` |
+| m5stack:esp32 core | **3.3.8** (latest) at `%LOCALAPPDATA%\Arduino15\packages\m5stack\hardware\esp32\3.3.8` |
+| M5Stack board manager URL | already in `%LOCALAPPDATA%\Arduino15\arduino-cli.yaml` |
 | M5Unified / M5GFX | **0.2.19 / 0.2.26 installed** (both latest) |
 | NimBLE-Arduino | **2.5.1** — BLE for the GoPro central, HID keyboard and Claude buddy |
 | ArduinoJson | **7.4.3** — parses the Claude desktop protocol |
 | pyserial / bleak | for `tools/capture.py` and `tools/claude_cli_bridge.py` |
-| Sketchbook | `C:\Users\jacob\OneDrive\Documents\Arduino` (note: **OneDrive**, not plain `Documents`) |
+| Sketchbook | `%USERPROFILE%\OneDrive\Documents\Arduino` (note: **OneDrive**, not plain `Documents`) |
 | PlatformIO | not installed |
 | ESP-IDF | not installed |
 | Python | 3.13.5 |

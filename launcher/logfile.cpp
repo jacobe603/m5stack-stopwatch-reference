@@ -11,6 +11,12 @@ namespace {
 bool g_mounted = false;
 char g_path[48] = "";
 
+// One definition, written by startSession() and re-written by append() if the
+// file has gone missing - see the note there.
+const char* CSV_HEADER =
+    "utc,local,session_clock,session_ms,goalie,event,"
+    "saves,goals,poss_us_ms,poss_them_ms\r\n";
+
 // Both stamps for one instant. Taking them from a single time(nullptr) matters:
 // two calls could straddle a second boundary and put a row's UTC and local
 // columns one second apart, which is exactly the kind of thing you would chase
@@ -60,8 +66,7 @@ const char* startSession() {
 
   File f = FFat.open(g_path, FILE_WRITE);
   if (!f) { g_path[0] = '\0'; return g_path; }
-  f.print("utc,local,session_clock,session_ms,goalie,event,"
-          "saves,goals,poss_us_ms,poss_them_ms\r\n");
+  f.print(CSV_HEADER);
   f.close();
   return g_path;
 }
@@ -69,8 +74,16 @@ const char* startSession() {
 bool append(const char* path, const Event& e) {
   if (!path || !path[0] || !begin()) return false;
 
+  // The file can disappear under us: the log server can delete a session
+  // while the shot counter still holds its path, and FILE_APPEND on a missing
+  // file silently CREATES it. Without this the game would carry on writing
+  // into a CSV with no header row - readable by column position, broken for
+  // anything that parses by column name, and with no sign anything was lost.
+  const bool recreated = !FFat.exists(path);
+
   File f = FFat.open(path, FILE_APPEND);
   if (!f) return false;
+  if (recreated) f.print(CSV_HEADER);
 
   char utc[32], local[32];
   stamps(utc, sizeof(utc), local, sizeof(local));

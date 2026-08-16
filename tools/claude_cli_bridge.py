@@ -42,6 +42,7 @@ ONE LINK AT A TIME
 import argparse
 import asyncio
 import json
+import os
 import sys
 import threading
 import time
@@ -81,6 +82,18 @@ HEARTBEAT_S = 5.0
 # keeps the BLE payload short and makes what lands on screen predictable here.
 FEED_MAX = 6
 FEED_CHARS = 43
+
+# Subscription rate limits (the 5-hour and 7-day windows).
+#
+# These are NOT available from any API: the Messages API's `usage` is
+# per-request tokens, the Admin API covers organization API spend, and
+# ~/.claude/stats-cache.json holds activity with no quota field. The only
+# place Claude Code surfaces them is the JSON it pipes to a statusLine
+# command - so the statusline script exports them here and this daemon
+# forwards them to the device. See claude-buddy.md.
+RATE_LIMITS_PATH = os.path.join(
+    os.path.expanduser("~"), ".claude", "rate-limits.json"
+)
 
 
 def log(msg: str) -> None:
@@ -201,6 +214,43 @@ class Bridge:
         self._feed.insert(0, line[:FEED_CHARS])
         del self._feed[FEED_MAX:]
 
+    @staticmethod
+    def _rate_limits() -> dict | None:
+        """Read the statusline's rate-limit export, or None if unavailable.
+
+        Missing file is the normal case on a machine where no subscription
+        session has rendered a status line yet, and on API-key sessions,
+        which carry no `rate_limits` at all. Returns None rather than zeros
+        so the device can say "unknown" instead of implying a full quota.
+        """
+        try:
+            with open(RATE_LIMITS_PATH, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            return None
+
+        captured = d.get("captured_at")
+        if not isinstance(captured, (int, float)):
+            return None
+
+        now = int(time.time())
+        out = {"age": max(0, now - int(captured))}
+        for src, dst in (("five_hour", "h5"), ("seven_day", "d7")):
+            pct = d.get(f"{src}_pct")
+            reset = d.get(f"{src}_resets_at")
+            if isinstance(pct, (int, float)):
+                out[f"{dst}_pct"] = round(pct)
+            if isinstance(reset, (int, float)):
+                # Seconds remaining, resolved HERE rather than sending the
+                # epoch: this host's clock is the one that agrees with the
+                # server's window, so the device never has to be right about
+                # the time to show a correct countdown.
+                out[f"{dst}_in"] = max(0, int(reset) - now)
+
+        # Only an age and nothing else means the file exists but carried no
+        # usable window - not worth sending.
+        return out if len(out) > 1 else None
+
     def _snapshot(self) -> dict:
         now = time.time()
         self._sessions = {k: v for k, v in self._sessions.items()
@@ -221,6 +271,9 @@ class Bridge:
         # the device shows its "nothing yet" state rather than a blank list.
         if self._feed:
             snap["entries"] = list(self._feed)
+        limits = self._rate_limits()
+        if limits:
+            snap["limits"] = limits
         if self._prompt:
             snap["prompt"] = self._prompt
         return snap

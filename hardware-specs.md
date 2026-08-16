@@ -7,7 +7,7 @@ Sources, in order of authority:
    actually drives the board (M5GFX 0.2.26 / M5Unified 0.2.19).
 3. `boards.txt` + `variants/m5stack_stopwatch/pins_arduino.h` from m5stack:esp32 **3.3.8**,
    read from the local install at
-   `C:\Users\jacob\AppData\Local\Arduino15\packages\m5stack\hardware\esp32\3.3.8\`.
+   `%LOCALAPPDATA%\Arduino15\packages\m5stack\hardware\esp32\3.3.8\`.
 
 Where these disagree, the disagreement is called out rather than resolved silently.
 

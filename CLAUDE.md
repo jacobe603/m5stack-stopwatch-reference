@@ -51,6 +51,14 @@ than recompiling to check each one.
 flash, run, read the serial capture — then physically press the thing. Anything involving buttons,
 touch, the IMU or haptics is only "verified" once a person has confirmed it on the device.
 
+**You can, however, see the screen.** `python tools/screenshot.py --port COM5 --out x.png` pulls the
+panel's framebuffer over USB and writes a PNG — real pixels, no camera. Use it to check layout
+yourself instead of asking whether text overlaps: three collisions in `app_buddy.cpp` were found
+this way. The person still has to navigate to the screen you want. Two traps it already cost:
+the framebuffer is **big-endian** (decoding it wrong yields a plausible image with red and green
+swapped), and a screen that repaints while the read runs can tear — capture twice and compare if a
+result looks odd.
+
 **Use `tools/capture.py`, never `arduino-cli monitor`.** pyserial and `arduino-cli monitor` assert
 DTR/RTS on open, which on this board's native USB-Serial/JTAG requests the ROM bootloader: the
 sketch stops and serial goes silent, and *attaching the monitor is what caused it*. `capture.py`
@@ -344,11 +352,13 @@ for the battery-runtime figures, which are still arithmetic rather than metered.
 | `claude-buddy.md` | The official Claude desktop BLE protocol, and the buddy app |
 | `shot-counter.md` | The goalie shot counter: requirements, input design, data model, roadmap |
 | `lessons-learned.md` | Running log of what actually bit us, and why |
+| `llm-development.md` | How this repo is structured for LLM-assisted firmware work, and why |
 | `references.md` | Annotated links: official docs, datasheets, protocols, community projects |
 | `README.md` | Public-facing overview: apps, verified status, known gaps |
 | `launcher/` | **The application.** App shell + shot counter, stopwatch, Wi-Fi time, GoPro, HID, buddy, session logs, settings |
 | `validate/` | Hardware validation sketch — run this first on a new device |
 | `tools/capture.py` | Bounded serial capture that does not trip download mode |
+| `tools/screenshot.py` | Framebuffer → PNG over USB serial; works on any screen, in any app |
 | `tools/claude_cli_bridge.py` | Bridges Claude Code **CLI** permission prompts to the device over BLE |
 | `docs/StopWatch-C152-datasheet.pdf` | Official product datasheet, rev 2026-08-11 |
 
