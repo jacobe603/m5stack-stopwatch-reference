@@ -231,6 +231,31 @@ minutes, `running` those seen in the last thirty seconds, `waiting` is 1 while a
 ACTIVITY page shows `---` rather than a number synthesised from tool-call counts. A fabricated
 figure on a screen labelled "output tokens" would be worse than an empty one.
 
+### Two bugs found by actually using it
+
+**1. `Characteristic 6e400003-... was not found!`, intermittently.** The host connected, discovery
+succeeded, and the NUS characteristic was simply absent - then a retry or two later it worked.
+
+Cause: **NimBLE will not register a GATT service added after `NimBLEServer::start()`.** Both
+peripherals used to build their services lazily in `begin()`, so whether the buddy service existed
+depended on which app the user happened to open first, and whether the HID keyboard had already
+started the server.
+
+Fix: services no longer build themselves. Each peripheral registers a **builder** at boot
+(`hid::registerGatt()`, `buddy::registerGatt()`), and `blecore::acquire()` runs every builder and
+starts the server **once**. Advertising, not registration, is what controls visibility.
+
+Generalisable: **anything a GATT server exposes must exist before the server starts.** A lazily
+added service produces a failure that is remote-side, intermittent, and ordering-dependent - about
+the worst combination to debug from the device end, because the device itself looks fine.
+
+**2. The buttons were labelled A and B.** The screen said `A ALLOW ONCE` / `B DENY`, but the device
+has no A or B written on it - it has a left button and a right button. The first live test approved
+nothing and denied a `git push`, because "A" was read as "the first one I reached".
+
+Every on-screen hint across all six apps now says **LEFT** and **RIGHT**. Label controls with what
+the user can see, not with what the code calls them.
+
 ### One link at a time
 
 A BLE peripheral accepts one central. **Claude Desktop's Hardware Buddy and this daemon cannot both

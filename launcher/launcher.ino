@@ -109,7 +109,7 @@ void drawLauncher() {
   snprintf(pos, sizeof(pos), "%d / %d", g_sel + 1, APP_COUNT);
   ui::text(pos, 300, 0x39C7, &fonts::Font2, 1);
 
-  ui::text("A OPEN    B NEXT", 350, 0x39C7, &fonts::Font2, 1);
+  ui::text("LEFT OPEN   RIGHT NEXT", 350, 0x39C7, &fonts::Font2, 1);
 
   ui::batteryArc();
   M5.Display.endWrite();
@@ -159,6 +159,12 @@ void setup() {
   M5.Rtc.setSystemTimeFromRtc();
 
   M5.Display.setBrightness(loadBrightness());
+
+  // Register every BLE service builder BEFORE anything can bring the stack up.
+  // NimBLE will not register a service added after the server starts, and the
+  // failure is intermittent and remote-side, which makes it miserable to debug.
+  hid::registerGatt();
+  buddy::registerGatt();
 
   // Set the BLE name before anything can bring the stack up - it is baked in
   // at init() and cannot be changed afterwards. It must start with "Claude"

@@ -240,11 +240,13 @@ void sendDecision(const char* decision) {
 
 }  // namespace
 
-void begin() {
-  if (g_running) return;
-  blecore::acquire();
-
-  NimBLEServer* server = NimBLEDevice::createServer();   // singleton
+// Runs inside blecore::acquire(), BEFORE the server starts. Building this
+// service lazily on first app open was the cause of intermittent host-side
+// "Characteristic 6e400003-... was not found!" - NimBLE will not register a
+// service added after NimBLEServer::start(), and which app opened first
+// decided whether it worked.
+void buildGatt(void* serverPtr) {
+  NimBLEServer* server = (NimBLEServer*)serverPtr;
   server->setCallbacks(&g_serverCB, false);
 
   g_svc = server->createService(SVC_NUS);
@@ -252,12 +254,15 @@ void begin() {
       CHR_RX, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   g_rx->setCallbacks(&g_rxCB);
   g_tx = g_svc->createCharacteristic(CHR_TX, NIMBLE_PROPERTY::NOTIFY);
-
   g_svc->start();
-  server->start();
+}
 
-  Serial.printf("buddy: service up, advertising as '%s'\n", blecore::name());
+void registerGatt() { blecore::registerGatt(buildGatt); }
 
+void begin() {
+  if (g_running) return;
+  blecore::acquire();   // builds the GATT database if this is the first user
+  Serial.printf("buddy: advertising as '%s'\n", blecore::name());
   g_running = true;
   blecore::advertiseNus(true);
 }

@@ -46,6 +46,20 @@ void advertiseHid(bool on);   // HID keyboard: appearance + 0x1812
 void advertiseNus(bool on);   // Nordic UART: the Claude buddy service
 void refreshAdvertising();
 
+// --- GATT database ----------------------------------------------------------
+// NimBLE requires every service to exist BEFORE NimBLEServer::start(). A
+// service added afterwards may never be registered, and the symptom is nasty:
+// the peer connects, discovery succeeds, and the characteristic is simply
+// absent - "Characteristic 6e400003-... was not found!". It is intermittent,
+// because whether it works depends on which app happened to open first.
+//
+// So services do not build themselves lazily. Each peripheral registers a
+// builder at boot, and acquire() runs every builder and starts the server
+// exactly once. Registration must happen before the first acquire().
+class NimBLEServerFwd;
+typedef void (*GattBuilder)(void* server);   // void* to keep NimBLE out of this header
+void registerGatt(GattBuilder fn);
+
 // The name Windows shows in its Bluetooth device list, and the name the GoPro
 // sees. Must be set before the first acquire() to take effect.
 void setName(const char* name);

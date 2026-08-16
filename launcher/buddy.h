@@ -31,6 +31,10 @@
 
 namespace buddy {
 
+// Registers the GATT builder with blecore. Call once at boot, BEFORE anything
+// brings the BLE stack up - see the GATT note in ble_core.h.
+void registerGatt();
+
 void begin();
 void end();
 bool isRunning();

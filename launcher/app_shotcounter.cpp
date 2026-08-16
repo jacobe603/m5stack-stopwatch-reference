@@ -245,8 +245,8 @@ void drawPrompt() {
   ui::bigNumber(buf, 205, ui::COL_TEXT, 2);
   ui::text("SHOTS RECORDED", 262, ui::COL_DIM, &fonts::Font2, 1);
 
-  ui::text("A  RESUME", 322, ui::COL_SAVE, &fonts::Font4, 1);
-  ui::text("B  NEW SESSION", 362, ui::COL_GOAL, &fonts::Font4, 1);
+  ui::text("LEFT   RESUME", 322, ui::COL_SAVE, &fonts::Font4, 1);
+  ui::text("RIGHT  NEW SESSION", 362, ui::COL_GOAL, &fonts::Font4, 1);
   M5.Display.endWrite();
 }
 

@@ -306,3 +306,75 @@ unreliable remote one happen together, commit the local one first.**
 The corollary is that a silent remote failure must become visible some other way — hence
 `BUZZ_ALERT` on link loss and the `GP` / `GP..` indicator. Without those, tagging stops and
 counting carries on looking perfectly normal.
+
+
+---
+
+## 2026-08-15 (evening) — BLE peripherals, and two bugs only real use could find
+
+### A BLE advertisement is 31 bytes, and overflow fails silently
+
+Advertising the Claude buddy service never worked until the payload was measured:
+
+| Item | Bytes |
+|---|---|
+| Flags | 3 |
+| 128-bit NUS service UUID | 18 |
+| 18-character device name | 20 |
+| **Total** | **41** |
+
+Ten over, so advertising did not start and no host could see the device. It had *looked* like a
+name problem, because lengthening the name is what pushed it over.
+
+Fix: service UUIDs in the advertisement, **name in the scan response** - a second, separate 31-byte
+budget. Advertising is now built centrally in `ble_core.cpp` so two peripherals share one coherent
+payload (29 of 31) instead of overwriting each other's.
+
+**Rule: budget advertising bytes explicitly.** 128-bit UUIDs are expensive; names are expensive;
+you cannot have much of both in one packet.
+
+### GATT services must exist before the server starts
+
+Symptom: the host connects, discovery succeeds, and the characteristic is **absent** -
+`Characteristic 6e400003-... was not found!` - intermittently, clearing after a retry or two.
+
+Cause: services were built lazily in each peripheral's `begin()`. NimBLE does not register a
+service added after `NimBLEServer::start()`, so whether it worked depended on which app opened
+first.
+
+Fix: peripherals register a *builder* at boot; `blecore::acquire()` runs them all and starts the
+server once.
+
+**The general shape is worth remembering:** a lazily registered GATT service fails *remotely*,
+*intermittently*, and *depending on startup order*. From the device side everything looks healthy.
+Build the whole database up front and let advertising decide what is visible.
+
+### Label controls with what the user can see
+
+The permission screen said `A ALLOW ONCE` / `B DENY`. The device has no A or B printed on it - it
+has a left button and a right button. The first live test came back `deny` on a `git push`, because
+"A" got read as "the first one I reached".
+
+Nothing was wrong with the mapping. The label was wrong. All six apps now say **LEFT** and
+**RIGHT**.
+
+This is the second time the A/B naming has cost time - the first was the `validate` sketch's page
+cycling. Internal names leaking onto a physical device's screen is a recurring bug, not a one-off.
+
+### The fail-safe proved itself in production, unplanned
+
+While the CLI hook was live and the device was disconnected, the daemon logged three real entries:
+
+```
+[20:04:57] Bash: no opinion
+[20:06:15] Bash: no opinion
+[20:07:09] Bash: no opinion
+```
+
+Those were this session's own Bash calls. The bridge was down, and Claude Code carried on
+completely normally - which is exactly the designed behaviour, observed by accident rather than by
+test.
+
+It also surfaced a consequence worth planning for: **a global hook applies to the session doing the
+development.** With the device connected, every build command would have blocked on a button press.
+Stop the daemon while working on the thing the daemon depends on.

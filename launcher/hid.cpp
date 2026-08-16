@@ -155,11 +155,10 @@ bool tapKey(uint8_t modifiers, uint8_t usage) {
 
 }  // namespace
 
-void begin() {
-  if (g_running) return;
-  blecore::acquire();
-
-  g_server = NimBLEDevice::createServer();
+// Runs inside blecore::acquire(), before the server starts. Must not start the
+// server itself - blecore does that once, after every builder has run.
+void buildGatt(void* serverPtr) {
+  g_server = (NimBLEServer*)serverPtr;
   g_server->setCallbacks(&g_serverCB, false);
 
   g_hid = new NimBLEHIDDevice(g_server);
@@ -170,9 +169,13 @@ void begin() {
   g_hid->setHidInfo(0x00, 0x01);                 // country 0, remote-wake capable
   g_hid->setReportMap((uint8_t*)REPORT_MAP, sizeof(REPORT_MAP));
   g_hid->setBatteryLevel(100);
+}
 
-  g_server->start();
+void registerGatt() { blecore::registerGatt(buildGatt); }
 
+void begin() {
+  if (g_running) return;
+  blecore::acquire();   // builds the GATT database if this is the first user
   // Advertising is built centrally so the HID and Claude-buddy payloads share
   // one 31-byte budget instead of overwriting each other. See ble_core.h.
   g_running = true;
@@ -184,6 +187,9 @@ void end() {
   g_running = false;
   blecore::advertiseHid(false);
   g_connected = false;
+  // The stack only tears down when the LAST user releases it; blecore rebuilds
+  // these on the next acquire(). Null them so nothing can dereference a
+  // freed object in between.
   g_input = nullptr;
   g_hid = nullptr;
   g_server = nullptr;

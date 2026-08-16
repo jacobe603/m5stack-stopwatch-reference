@@ -7,6 +7,9 @@
 namespace blecore {
 
 namespace {
+constexpr int MAX_GATT = 4;
+GattBuilder g_gatt[MAX_GATT] = {nullptr};
+int  g_gattCount = 0;
 int  g_refs = 0;
 char g_name[32] = "Claude StopWatch";
 bool g_advHid = false;
@@ -18,6 +21,12 @@ const NimBLEUUID UUID_NUS("6e400001-b5a3-f393-e0a9-e50e24dcca9e");
 
 void setName(const char* name) {
   if (name && *name) snprintf(g_name, sizeof(g_name), "%s", name);
+}
+
+void registerGatt(GattBuilder fn) {
+  if (!fn || g_gattCount >= MAX_GATT) return;
+  for (int i = 0; i < g_gattCount; i++) if (g_gatt[i] == fn) return;  // idempotent
+  g_gatt[g_gattCount++] = fn;
 }
 
 void acquire() {
@@ -34,6 +43,14 @@ void acquire() {
   // and no way for a host to read one back.
   NimBLEDevice::setSecurityAuth(true, false, true);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+
+  // Build the WHOLE GATT database, then start the server once. Every
+  // peripheral's services exist from this moment regardless of which app the
+  // user opens - advertising, not registration, is what controls visibility.
+  NimBLEServer* server = NimBLEDevice::createServer();
+  for (int i = 0; i < g_gattCount; i++) g_gatt[i]((void*)server);
+  server->start();
+  Serial.printf("BLE: stack up, %d service builder(s) registered\n", g_gattCount);
 }
 
 void release() {

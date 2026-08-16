@@ -82,8 +82,8 @@ void drawPrompt() {
     ui::text(line[i], y, ui::COL_DIM, &fonts::Font2, 1);
   }
 
-  ui::text("A  ALLOW ONCE", 296, ui::COL_SAVE, &fonts::Font4, 1);
-  ui::text("B  DENY", 336, ui::COL_GOAL, &fonts::Font4, 1);
+  ui::text("LEFT   ALLOW ONCE", 296, ui::COL_SAVE, &fonts::Font4, 1);
+  ui::text("RIGHT   DENY", 336, ui::COL_GOAL, &fonts::Font4, 1);
 
   // The desktop prompt often offers more than two options ("always allow",
   // "reject and tell Claude why"). The BLE API carries only "once" and "deny",
@@ -143,7 +143,7 @@ void drawIdle() {
     ui::text("(needs Developer Mode)", 288, 0x39C7, &fonts::Font2, 1);
   }
 
-  ui::text(buddy::isRunning() ? "A STOP    B NEXT" : "A START   B NEXT", 378,
+  ui::text(buddy::isRunning() ? "LEFT STOP   RIGHT NEXT" : "LEFT START  RIGHT NEXT", 378,
            0x39C7, &fonts::Font2, 1);
 
   ui::batteryArc();
@@ -190,7 +190,7 @@ void drawStats() {
 
   // The honest caveat, on screen rather than only in the docs.
   ui::text("output only - not a quota", 358, 0x39C7, &fonts::Font2, 1);
-  ui::text("B  NEXT", 392, 0x39C7, &fonts::Font2, 1);
+  ui::text("RIGHT  NEXT", 392, 0x39C7, &fonts::Font2, 1);
 
   ui::batteryArc();
   ui::flashRedraw();

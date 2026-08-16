@@ -94,7 +94,7 @@ void draw() {
   ui::text(hidline, 372, g_hidAuto ? ui::COL_SAVE : 0x5AEB, &fonts::Font2, 1);
   ui::text("tap here to change", 394, 0x39C7, &fonts::Font2, 1);
 
-  ui::text("A DIMMER    B BRIGHTER", 268, 0x39C7, &fonts::Font2, 1);
+  ui::text("LEFT DIMMER  RIGHT BRIGHTER", 268, 0x39C7, &fonts::Font2, 1);
 
   ui::batteryArc();
   ui::flashRedraw();

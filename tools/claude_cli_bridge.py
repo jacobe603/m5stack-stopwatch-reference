@@ -18,8 +18,14 @@ WHY A DAEMON, AND NOT A SCRIPT PER HOOK CALL
 
 FAIL SAFE, ALWAYS
     If the device is off, out of range, busy, or you simply do not press
-    anything, the hook returns "escalate" and you get Claude Code's normal
-    terminal prompt. It never blocks a session and never silently approves.
+    anything, the hook returns NO DECISION and Claude Code's normal permission
+    flow applies unchanged - existing allow rules still work, and anything that
+    would normally prompt still prompts.
+
+    It deliberately does NOT return "escalate" in that case. escalate forces a
+    permission dialog even for calls the user has already allowlisted, so a
+    daemon that happens to be down would start interrupting on every tool call.
+    "No answer" must mean "no opinion", never "override the user's own rules".
 
 SETUP
     pip install bleak
@@ -200,12 +206,12 @@ class Bridge:
 
     # --- the bit the hook calls -----------------------------------------
 
-    async def ask(self, tool: str, hint: str, session_id: str) -> str:
-        """Returns 'allow', 'deny' or 'escalate'."""
+    async def ask(self, tool: str, hint: str, session_id: str):
+        """Returns 'allow', 'deny', or None for 'no opinion'."""
         self._sessions[session_id or "cli"] = time.time()
 
         if not self.connected:
-            return "escalate"
+            return None
 
         req_id = uuid.uuid4().hex[:12]
         fut: asyncio.Future = self.loop.create_future()
@@ -225,12 +231,13 @@ class Bridge:
             self._msg = f"{tool}: {hint[:40]}" if hint else tool
             await self._send_snapshot()
 
-        # The device protocol only defines these two.
+        # The device protocol only defines these two. Anything else - most
+        # often a timeout because nobody pressed a button - is no opinion.
         if decision == "once":
             return "allow"
         if decision == "deny":
             return "deny"
-        return "escalate"
+        return None
 
     def note_activity(self, session_id: str, tool: str, hint: str):
         self._sessions[session_id or "cli"] = time.time()
@@ -250,7 +257,11 @@ def summarise(tool: str, tool_input: dict) -> str:
     return json.dumps(tool_input, separators=(",", ":"))[:90]
 
 
-def hook_response(decision: str, reason: str) -> dict:
+def hook_response(decision, reason: str) -> dict:
+    """`decision` of None means "no opinion" - an empty object, so Claude Code
+    applies its normal permission flow."""
+    if decision is None:
+        return {}
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -289,14 +300,13 @@ class Handler(BaseHTTPRequestHandler):
             decision = fut.result(timeout=self.bridge.timeout + 10)
         except Exception as exc:                        # noqa: BLE001
             log(f"ask failed: {exc}")
-            decision = "escalate"
+            decision = None
 
         reason = {
             "allow": "Approved on the StopWatch",
             "deny": "Denied on the StopWatch",
-            "escalate": "StopWatch unavailable or no response",
-        }[decision]
-        log(f"{tool}: {decision}")
+        }.get(decision, "")
+        log(f"{tool}: {decision or 'no opinion'}")
 
         body = json.dumps(hook_response(decision, reason)).encode("utf-8")
         self.send_response(200)
@@ -356,9 +366,10 @@ def run_client(port: int) -> int:
         with urllib.request.urlopen(req, timeout=60) as resp:
             sys.stdout.write(resp.read().decode("utf-8"))
     except Exception:                                   # noqa: BLE001
-        # Daemon down: escalate rather than block or approve.
-        sys.stdout.write(json.dumps(
-            hook_response("escalate", "StopWatch bridge not running")))
+        # Daemon down: emit no decision so the normal permission flow applies.
+        # Emphatically not "escalate", which would override allow rules and
+        # nag on every tool call whenever this daemon is not running.
+        sys.stdout.write("{}")
     return 0
 
 

@@ -40,6 +40,10 @@
 
 namespace hid {
 
+// Registers the GATT builder with blecore. Call once at boot, BEFORE anything
+// brings the BLE stack up - see the GATT note in ble_core.h.
+void registerGatt();
+
 void begin();          // start advertising as a keyboard
 void end();            // stop and release the radio
 bool isRunning();

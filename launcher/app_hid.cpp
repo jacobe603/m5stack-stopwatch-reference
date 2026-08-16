@@ -77,7 +77,7 @@ void draw() {
     ui::text(g_toast, 340, ui::COL_ACCENT, &fonts::Font4, 1);
   }
 
-  ui::text(conn ? "A TYPE   B STOP" : "A TYPE   B START", 380, 0x39C7,
+  ui::text(conn ? "LEFT TYPE   RIGHT STOP" : "LEFT TYPE   RIGHT START", 380, 0x39C7,
            &fonts::Font2, 1);
 
   ui::batteryArc();
