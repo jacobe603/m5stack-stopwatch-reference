@@ -2,8 +2,11 @@
 //
 // Two states:
 //
-//   IDLE    live session counts, the desktop's one-line summary, and today's
-//           token count. Glanceable from across a desk.
+//   STATUS  live session counts and the desktop's one-line summary.
+//   STATS   token counters, large. Labelled ACTIVITY, not usage: the protocol
+//           carries no quota, limit, remaining or reset - only output-token
+//           counts - so presenting it as "usage limits" would be a lie in the
+//           one direction that matters.
 //   PROMPT  a permission decision is blocking a session. Big, unmissable, and
 //           answerable with the two buttons.
 //
@@ -12,7 +15,8 @@
 //
 // Controls (idle):
 //   BtnA click -> start / stop the BLE service
-//   BtnB hold  -> forget bonds
+//   BtnB click -> next page (status <-> activity), matching BtnB in the launcher
+//   BtnB hold  -> stop the service
 //
 // Controls (prompt):
 //   BtnA click -> ALLOW ONCE     BtnB click -> DENY
@@ -27,9 +31,29 @@
 
 namespace {
 
+enum Page : uint8_t { PAGE_STATUS = 0, PAGE_STATS, PAGE_COUNT };
+
+Page     g_page = PAGE_STATUS;
 bool     g_dirty = true;
 uint32_t g_lastDraw = 0;
 bool     g_wasPrompt = false;
+
+// Splits a count into a numeric string and a unit, because Font7 - the big
+// seven-segment face - has digits, '.', ':' and '-' and no letters at all.
+// So "184.5" goes in Font7 and "K" goes in the label underneath.
+void formatCount(long v, char* num, size_t numLen, const char** unit) {
+  if (v < 0) v = 0;
+  if (v >= 1000000L) {
+    snprintf(num, numLen, "%ld.%02ld", v / 1000000L, (v % 1000000L) / 10000L);
+    *unit = "M";
+  } else if (v >= 1000L) {
+    snprintf(num, numLen, "%ld.%01ld", v / 1000L, (v % 1000L) / 100L);
+    *unit = "K";
+  } else {
+    snprintf(num, numLen, "%ld", v);
+    *unit = "";
+  }
+}
 
 void drawPrompt() {
   M5.Display.startWrite();
@@ -119,8 +143,54 @@ void drawIdle() {
     ui::text("(needs Developer Mode)", 288, 0x39C7, &fonts::Font2, 1);
   }
 
-  ui::text(buddy::isRunning() ? "A STOP" : "A START", 378, 0x39C7,
-           &fonts::Font2, 1);
+  ui::text(buddy::isRunning() ? "A STOP    B NEXT" : "A START   B NEXT", 378,
+           0x39C7, &fonts::Font2, 1);
+
+  ui::batteryArc();
+  ui::flashRedraw();
+  M5.Display.endWrite();
+}
+
+// Activity, NOT a quota. The protocol carries no usage limits - no remaining,
+// no reset time, no percentage - so this screen is deliberately labelled as
+// what it is. `tokens` is OUTPUT tokens only, excludes input and cache, and
+// resets whenever the desktop app restarts. Presenting it as "usage" would
+// mislead in the direction that matters.
+void drawStats() {
+  M5.Display.startWrite();
+  ui::clear();
+
+  const buddy::Snapshot& s = buddy::snapshot();
+  const bool live = buddy::isConnected() && !buddy::isStale();
+
+  ui::text("ACTIVITY", 74, ui::COL_DIM, &fonts::Font2, 1);
+
+  char num[16];
+  const char* unit = "";
+  formatCount(s.tokensToday, num, sizeof(num), &unit);
+
+  if (live || s.tokensToday > 0) {
+    ui::bigNumber(num, 176, ui::COL_ACCENT, 2);
+  } else {
+    ui::bigNumber("---", 176, 0x39C7, 2);
+  }
+
+  char label[40];
+  snprintf(label, sizeof(label), "%s OUTPUT TOKENS TODAY", unit);
+  ui::text(label, 232, ui::COL_TEXT, &fonts::Font2, 1);
+
+  M5.Display.drawFastHLine(ui::CX - 110, 262, 220, 0x2104);
+
+  // Session total, secondary.
+  formatCount(s.tokens, num, sizeof(num), &unit);
+  char line[40];
+  snprintf(line, sizeof(line), "%s%s this session", num, unit);
+  ui::text(line, 292, ui::COL_DIM, &fonts::Font4, 1);
+  ui::text("since desktop app started", 322, 0x39C7, &fonts::Font2, 1);
+
+  // The honest caveat, on screen rather than only in the docs.
+  ui::text("output only - not a quota", 358, 0x39C7, &fonts::Font2, 1);
+  ui::text("B  NEXT", 392, 0x39C7, &fonts::Font2, 1);
 
   ui::batteryArc();
   ui::flashRedraw();
@@ -129,6 +199,7 @@ void drawIdle() {
 
 void onEnter() {
   if (!buddy::isRunning()) buddy::begin();
+  g_page = PAGE_STATUS;
   g_dirty = true;
   g_lastDraw = 0;
   g_wasPrompt = buddy::hasPrompt();
@@ -160,6 +231,12 @@ void onLoop() {
       ui::buzz(ui::BUZZ_TICK);
       g_dirty = true;
     }
+    // BtnB cycles pages, matching what BtnB means in the launcher.
+    if (M5.BtnB.wasClicked()) {
+      g_page = (Page)((g_page + 1) % PAGE_COUNT);
+      ui::buzz(ui::BUZZ_TICK);
+      g_dirty = true;
+    }
     if (!navChordActive() && M5.BtnB.wasHold()) {
       buddy::end();
       ui::buzz(ui::BUZZ_LONG);
@@ -170,7 +247,9 @@ void onLoop() {
   // 2 Hz idle: the desktop only sends a keepalive every 10 s, so there is
   // nothing to gain from redrawing faster.
   if (g_dirty || millis() - g_lastDraw >= 500) {
-    if (prompt) drawPrompt(); else drawIdle();
+    if (prompt)                    drawPrompt();
+    else if (g_page == PAGE_STATS) drawStats();
+    else                           drawIdle();
     g_dirty = false;
     g_lastDraw = millis();
   }

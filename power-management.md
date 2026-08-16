@@ -104,6 +104,23 @@ reports the instantaneous pin state with no filtering.
 majority, or latch on a change only after N consecutive agreeing reads. A charging icon wired
 straight to this will flicker.
 
+### Better: use VBUS voltage to detect USB power
+
+For "is it plugged in", read the rail instead of the pin:
+
+```cpp
+const bool usbPresent = (M5.Power.getVBUSVoltage() > 4000);   // millivolts
+```
+
+`getVBUSVoltage()` **does** have an `M5PM1` case in M5Unified 0.2.19 and returns a real voltage,
+which does not bounce the way a charge-termination GPIO does.
+
+**`getBatteryCurrent()` does not work on this board.** Its switch in `Power_Class.cpp` covers
+AXP192, AXP2101, INA3221 and INA226 but has **no `pmic_m5pm1` case**, so it returns a hard `0`.
+That is worse than no reading, because 0 is a plausible-looking value — anything reporting
+"charging" from a negative current will conclude the opposite. Omit the field rather than publish
+a fabricated zero.
+
 On sibling M5 boards `getBatteryLevel()` is a voltage-curve estimate, not coulomb counting, and it
 sags under load. Read it when idle, not mid-flush. **UNVERIFIED** whether the M5PM1 provides
 anything better on this board — the 100% reading above does not exercise the interesting part of

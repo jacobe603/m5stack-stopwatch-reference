@@ -82,7 +82,17 @@ void sendStatusAck() {
   JsonObject bat = data["bat"].to<JsonObject>();
   bat["pct"] = M5.Power.getBatteryLevel();
   bat["mV"]  = M5.Power.getBatteryVoltage();
-  bat["usb"] = (M5.Power.isCharging() == m5::Power_Class::is_charging);
+
+  // USB presence from the VBUS rail, NOT from isCharging(). isCharging() reads
+  // a PMIC GPIO with no filtering and flickers 1/0/0 at the top of the charge
+  // curve (measured - see power-management.md), which would make the desktop's
+  // stats panel strobe. VBUS is a voltage and does not bounce.
+  bat["usb"] = (M5.Power.getVBUSVoltage() > 4000);
+
+  // bat.mA is deliberately omitted: getBatteryCurrent() has no case for the
+  // M5PM1 in M5Unified 0.2.19, so it returns 0. The protocol says negative mA
+  // means charging, so a hard 0 would read as "not charging" rather than
+  // "unknown". The spec allows omitting fields you do not have; omit it.
 
   JsonObject sys = data["sys"].to<JsonObject>();
   sys["up"]   = (uint32_t)(millis() / 1000);

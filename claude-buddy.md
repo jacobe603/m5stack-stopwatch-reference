@@ -86,7 +86,30 @@ so this is the one case where an app is allowed to interrupt.
 | State | `BtnA` | `BtnB` |
 |---|---|---|
 | Prompt showing | **ALLOW ONCE** | **DENY** |
-| Idle | start / stop the service | hold: stop |
+| Idle | start / stop the service | next page (hold: stop) |
+
+Two idle pages, cycled with `BtnB`:
+
+- **STATUS** — connection state, session counts, the desktop's `msg` summary.
+- **ACTIVITY** — token counters, large.
+
+### There are no usage limits in this protocol
+
+Worth stating plainly, because it is the obvious thing to want from a desk display. The snapshot
+carries **no quota, limit, remaining, reset time or percentage**. The only usage-adjacent fields are:
+
+| Field | What it actually is |
+|---|---|
+| `tokens` | Cumulative **output** tokens since the desktop app started |
+| `tokens_today` | Output tokens since local midnight, persisted across restarts |
+
+These are **output tokens only** — no input, no cache — and `tokens` resets whenever the desktop app
+restarts. Claude's usage limits are computed differently and reset on their own schedule, so a
+rising `tokens_today` says "you have been busy" and cannot say "you are near a limit".
+
+The screen is therefore labelled **ACTIVITY**, with "output only - not a quota" printed on it. Real
+usage limits live in `/usage` or the desktop UI and never cross the BLE link, so no hardware buddy
+can show them.
 
 Deliberately **not** the cycle-then-confirm selector the third-party project uses. One button each
 is faster and cannot be mis-selected from a stale mental model.
