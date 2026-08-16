@@ -13,7 +13,9 @@ The application this exists for is a **hockey goalie shot counter**
 ## Apps
 
 `launcher/` is one sketch containing an app shell and eight apps. `BtnB` (right) cycles, `BtnA`
-(left) opens, **both buttons held** returns to the launcher from anywhere.
+(left) opens, **both buttons held** returns to the launcher from anywhere. The launcher's position
+ring is also a **dial** — slide a finger around the rim to move through the apps in either
+direction, or land on a segment to jump to it. Touch never opens an app; that stays a button.
 
 | App | What it does | Verified |
 |---|---|---|

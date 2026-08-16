@@ -14,7 +14,9 @@
 //
 // Navigation:
 //   Launcher   BtnB click -> next app     BtnA click -> open
-//              touch          -> next app (never opens; that is a button)
+//              rim dial   -> slide a finger around the outer ring to move
+//                            through the apps in either direction, or land on
+//                            a segment to jump straight to it. NEVER opens.
 //   In an app  BOTH BUTTONS HELD          -> back to the launcher
 
 #include <M5Unified.h>
@@ -28,6 +30,7 @@
 #include "logfile.h"
 
 #include <time.h>
+#include <math.h>
 
 #if __has_include("config.h")
   #include "config.h"
@@ -69,6 +72,34 @@ Preferences g_sys;
 
 bool navChordActive() {
   return M5.BtnA.isPressed() && M5.BtnB.isPressed();
+}
+
+// --- Rim dial ---------------------------------------------------------------
+// The position ring doubles as the control that drives it. A finger anywhere on
+// the outer band selects the app whose segment it is over, so sliding around
+// the rim moves through the list in either direction and landing on a segment
+// jumps straight to it.
+//
+// The inner disc is deliberately dead. An absolute dial means a touch MOVES the
+// selection to wherever it landed, so the region that does that has to be one
+// you only reach on purpose - otherwise a thumb resting on the middle of the
+// screen silently changes what the open button will launch.
+
+constexpr int DIAL_R_MIN = 140;   // ~60% of the visible radius
+
+// Returns the app index under a touch, or -1 if the touch is off the dial.
+int dialIndexFor(int tx, int ty) {
+  const float dx = (float)tx - ui::CX, dy = (float)ty - ui::CY;
+  if (dx * dx + dy * dy < (float)DIAL_R_MIN * DIAL_R_MIN) return -1;
+
+  // Screen y grows downward, so atan2 already increases clockwise - the same
+  // direction fillArc sweeps. Adding 90 puts zero at 12 o'clock, matching the
+  // "-90 + i * span" the ring is drawn with, so the maths cannot drift out of
+  // step with the picture.
+  float deg = atan2f(dy, dx) * 180.0f / (float)M_PI + 90.0f;
+  while (deg <    0.0f) deg += 360.0f;
+  while (deg >= 360.0f) deg -= 360.0f;
+  return (int)(deg * APP_COUNT / 360.0f) % APP_COUNT;
 }
 
 void requestExitToLauncher() { g_exitReq = true; }
@@ -117,6 +148,7 @@ void drawLauncher() {
   ui::text(pos, 300, 0x39C7, &fonts::Font2, 1);
 
   ui::text("LEFT OPEN   RIGHT NEXT", 350, 0x39C7, &fonts::Font2, 1);
+  ui::text("OR SLIDE THE RIM", 374, 0x2124, &fonts::Font2, 1);
 
   ui::batteryArc();
   M5.Display.endWrite();
@@ -270,13 +302,18 @@ void loop() {
     }
     if (M5.Touch.getCount()) {
       auto t = M5.Touch.getDetail(0);
-      if (t.wasPressed()) {
+      // isPressed(), not wasPressed(): the selection has to track the finger
+      // for the whole drag, not just where it first landed.
+      if (t.isPressed()) {
+        const int idx = dialIndexFor(t.x, t.y);
         // Touch only ever CHANGES the highlight - it never launches. Opening
         // an app is a deliberate button press, so a stray touch while the
         // device is being picked up cannot drop you into an app.
-        g_sel = (g_sel + 1) % APP_COUNT;
-        ui::buzz(ui::BUZZ_TICK);
-        g_dirty = true;
+        if (idx >= 0 && idx != g_sel) {
+          g_sel = idx;
+          ui::buzz(ui::BUZZ_TICK);   // one tick per app crossed, so the list
+          g_dirty = true;            // can be felt going by without looking
+        }
       }
     }
     if (g_dirty) { drawLauncher(); g_dirty = false; }
