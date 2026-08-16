@@ -228,6 +228,7 @@ for the battery-runtime figures, which are still arithmetic rather than metered.
 | `launcher/` | **The application.** App shell + shot counter, stopwatch, Wi-Fi time, settings |
 | `validate/` | Hardware validation sketch — run this first on a new device |
 | `tools/capture.py` | Bounded serial capture that does not trip download mode |
+| `tools/claude_cli_bridge.py` | Bridges Claude Code **CLI** permission prompts to the device over BLE |
 | `docs/StopWatch-C152-datasheet.pdf` | Official product datasheet, rev 2026-08-11 |
 
 ## Built-in peripheral coverage

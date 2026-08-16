@@ -159,3 +159,80 @@ The device is on a desk next to the machine it is paired with, so the exposure i
 real, and `sec: false` says so rather than claiming otherwise. Resolving it properly means
 per-service security requirements, which is a NimBLE configuration problem worth solving before
 anyone treats this as more than a maker toy.
+
+
+---
+
+## Claude Code CLI — `tools/claude_cli_bridge.py`
+
+**The desktop BLE bridge does not see CLI sessions.** It reports what the desktop app knows about;
+Claude Code in a terminal is a separate process with no BLE bridge of its own. If the CLI is your
+main use of Claude, the buddy app alone will show you nothing.
+
+The gap is closed host-side, with **no firmware change** — the daemon speaks the same Nordic UART
+protocol the device already implements for the desktop.
+
+```
+Claude Code CLI --(PreToolUse hook, localhost)--> daemon --(BLE)--> StopWatch
+                <-------- permissionDecision -----        <-- button press --
+```
+
+### Why a daemon and not a script per hook
+
+A BLE scan plus connect costs 2-5 seconds. Running that on **every tool call** would make Claude
+Code unusable — this is the main flaw in the per-hook-process approach the third-party project
+takes. The daemon opens the link once and holds it; the hook only talks to localhost.
+
+### It fails safe, always
+
+If the device is off, out of range, already claimed by Claude Desktop, or you simply do not press
+anything, the hook returns **`escalate`** and you get Claude Code's normal terminal prompt.
+
+**Measured: 172 ms to escalate with no device present.** It never blocks a session and never
+silently approves. That property matters more than the feature — a permission bridge that can hang
+your terminal is worse than no bridge.
+
+### Setup
+
+```bash
+pip install bleak
+python tools/claude_cli_bridge.py            # leave running
+python tools/claude_cli_bridge.py --print-hook   # prints the settings.json block
+```
+
+Open the **CLAUDE BUDDY** app on the device first — the NUS service only advertises while it is
+running.
+
+Register the hook in `~/.claude/settings.json`. **Start with `"matcher": "Bash"`** and widen it once
+you trust it: matching every tool means a button press for every file read.
+
+Two hook forms are provided. `type: "http"` posts straight to the daemon with no process spawn at
+all and is the one to prefer; `type: "command"` runs the same script in `--client` mode as a
+fallback if the HTTP contract behaves differently than expected. The client mode does no Bluetooth
+and does not import bleak, so it cannot fail because of a missing dependency on the hook path.
+
+### Decision mapping
+
+| Device | Hook output |
+|---|---|
+| `BtnA` -> `once` | `permissionDecision: "allow"` |
+| `BtnB` -> `deny` | `permissionDecision: "deny"` |
+| timeout / no device / daemon down | `permissionDecision: "escalate"` |
+
+The current hook schema is `hookSpecificOutput.permissionDecision`, **not** the flat
+`{"decision": ...}` the third-party project emits — that format is outdated and would be ignored.
+
+### What the device shows for CLI sessions
+
+Sessions are inferred from the hooks themselves: `total` counts session IDs seen in the last five
+minutes, `running` those seen in the last thirty seconds, `waiting` is 1 while a prompt is open.
+
+**Token counters stay at zero, deliberately.** The CLI hook payload carries no token usage, so the
+ACTIVITY page shows `---` rather than a number synthesised from tool-call counts. A fabricated
+figure on a screen labelled "output tokens" would be worse than an empty one.
+
+### One link at a time
+
+A BLE peripheral accepts one central. **Claude Desktop's Hardware Buddy and this daemon cannot both
+be connected.** Disconnect one before using the other; the daemon will simply keep scanning and the
+hook will keep escalating until the device is free.
