@@ -12,17 +12,18 @@ The application this exists for is a **hockey goalie shot counter**
 
 ## Apps
 
-`launcher/` is one sketch containing an app shell and seven apps. `BtnB` (right) cycles, `BtnA`
+`launcher/` is one sketch containing an app shell and eight apps. `BtnB` (right) cycles, `BtnA`
 (left) opens, **both buttons held** returns to the launcher from anywhere.
 
 | App | What it does | Verified |
 |---|---|---|
-| **Shot counter** | Two goalies selected by screen orientation; save/goal on the buttons, hold to remove; every shot fires a GoPro HiLight | on device, not yet at a rink |
+| **Shot counter** | Two goalies selected by screen orientation; save/goal on the buttons, hold to remove; time of possession from the same flip; every shot fires a GoPro HiLight and appends to a session CSV | on device, not yet at a rink |
 | **Stopwatch** | Start/stop, lap, reset | yes |
 | **Wi-Fi time** | Syncs the RTC from NIST, then shuts the radio down | built, untested |
 | **GoPro** | Pair, record start/stop, HiLight tagging | **yes, HERO12 Black** |
 | **BLE keyboard** | Types a string from `config.h` into any BLE HID host | **yes, Windows 11** |
 | **Claude buddy** | Live Claude session state; answer permission prompts from the device | **yes, desktop and CLI** |
+| **Session logs** | Serves the session CSVs over Wi-Fi so they can be synced against video | **yes, downloaded and checked** |
 | **Settings** | Brightness, device info, BLE-keyboard auto-start | yes |
 
 ---
@@ -144,7 +145,7 @@ Lay out radially from **(234, 234)**.
 | [`references.md`](references.md) | Annotated links: official docs, datasheets, community projects |
 | [`launcher/`](launcher/) | **The application** — app shell, shot counter, stopwatch, GoPro, Wi-Fi, settings |
 | [`validate/`](validate/) | Hardware validation sketch — **run this first on a new device** |
-| [`tools/capture.py`](tools/capture.py) | Bounded serial capture that does not trip download mode |
+| [`tools/capture.py`](tools/capture.py) | Bounded serial capture that does not trip download mode, and survives a reset |
 | [`docs/`](docs/) | Official C152 datasheet PDF |
 
 ## The shot counter, in one paragraph
@@ -154,10 +155,12 @@ operator is watching the game, not the device, so the **two physical buttons plu
 motor do the counting**: left logs a save, right logs a goal, holding either takes one back, and
 each event confirms with a distinct haptic pattern so it works without a glance. **Flipping the
 device face-down switches to the opposing goalie** — a deliberately eyes-free mode where a
-mirror-image buzz tells you which counter is live. Every shot also fires a **GoPro HiLight**, so the
-video becomes navigable shot by shot. Counters reach NVS on every single press, because the power
-button is PMIC-wired and the firmware gets no shutdown warning. Full design in
-[`shot-counter.md`](shot-counter.md).
+mirror-image buzz tells you which counter is live. That same flip splits **time of possession**
+between the teams at no extra cost to the operator. Every shot also fires a **GoPro HiLight**, so
+the video becomes navigable shot by shot, and appends a row to a **timestamped session CSV** that
+you pull off over Wi-Fi to reconcile the counts against that video. Counters reach NVS on every
+single press, because the power button is PMIC-wired and the firmware gets no shutdown warning.
+Full design in [`shot-counter.md`](shot-counter.md).
 
 ## Known gaps
 
@@ -165,6 +168,12 @@ Stated plainly rather than left for someone to discover:
 
 - **The shot counter has never been used at a rink.** Everything else follows from an assumption
   about how it will be operated under game pressure.
+- **Possession measures the flipping, not the play.** It assumes the operator turns the device on
+  every change of possession — a continuous job, unlike counting shots. If that proves unsustainable
+  while actually watching a game, the input needs to move off orientation.
+- **Log export needs infrastructure Wi-Fi.** The `SESSION LOGS` app joins the network in `config.h`
+  as a station, so files come off after the game, not at the rink. A SoftAP mode would fix that and
+  is not built.
 - **Battery runtime is arithmetic, never measured.** The figures in
   [`power-management.md`](power-management.md) are estimates, and less trustworthy now that BLE can
   run continuously for the Claude buddy.

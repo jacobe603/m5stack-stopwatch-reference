@@ -90,22 +90,30 @@ counting.
 
 Dark background, one dominant number, everything else secondary.
 
+As built:
+
 ```
         +---------------------+
-       /      12 : 47          \        session clock, small, top arc
-      |                         |
-      |          28             |       SHOTS - the number you read
-      |         shots           |       from three feet away
-      |                         |
-      |   25 SV      3 GA       |       saves / goals against
-      |      .893               |       save percentage
-       \    [=========--]      /        battery ring or shot-rate arc
+       /       12:47           \        session clock, small, top arc
+      |          GP             |       GoPro link, only once one has existed
+      |          28             |       SHOTS for the goalie you are tracking -
+      |                         |       the number you read from three feet away
+      |   SV 25      GA 3       |       saves / goals against
+      |        .893             |       save percentage
+      |  US 43%     OPP 57%     |       possession, live side lit
+      |  ---------------------  |
+      |   OPP 12    10-2        |       the other goalie, always visible
+       \    [=========--]      /        battery arc (inner rim band)
         +---------------------+
 ```
 
 - `setTextDatum(middle_center)` and draw everything relative to **(234, 234)** — the verified centre.
 - Save percentage only appears once there are enough shots to mean anything — showing `1.000`
-  after one save is noise.
+  after one save is noise. It appears at 5 shots.
+- **Format it the way hockey does: `.917`, and `1.000` for a clean sheet.** The leading dot is
+  dropped only at 1.000. Formatting it as `".%03d"` unconditionally renders a perfect save
+  percentage as `.1000`, which at a glance reads as `.100` — the best possible number displayed as
+  the worst. This shipped and was caught in use.
 - Colour is doing real work here: saves green, goals red, and the whole screen flashing briefly on
   each event gives peripheral confirmation without needing to look directly.
 - Dim to ~10% after 20 s idle, blank after 60 s, full brightness on any button. A blanked AMOLED
@@ -137,13 +145,48 @@ Derived, never stored: `savePct = saves / shots`, shot rate, longest gap.
 Two tiers, because they have different failure modes:
 
 1. **Live counters -> NVS (`Preferences`), written on every single event.** Five or six `uint16`s
-   plus the session header. This is the crash- and power-cut-proof copy. Losing it means losing the
-   session, so it is worth the write.
-2. **Full event log -> a file per session on LittleFS/FFat.** 200 events is about 1 KB. Needed for
-   any post-hoc analysis (shot rate over time, streaks, period splits). Not needed for correctness.
+   plus the session header, in namespace `shotcnt`. This is the crash- and power-cut-proof copy.
+   Losing it means losing the session, so it is worth the write. The struct carries a
+   `PERSIST_VERSION`; bumping it discards any in-progress session on the next boot, which is the
+   intended behaviour but worth warning about before flashing.
+2. **Full event log -> one CSV per session on FFat.** Built — see below.
 
-The default partition scheme leaves only ~1.5 MB of SPIFFS; if session history matters, move to
-`app3M_fat9M_16MB` early — changing partition layout later wipes the filesystem.
+The board's default partition scheme is already `app3M_fat9M_16MB`, giving a **9.9 MB `ffat`
+partition** at 0x610000. No change needed. Changing partition layout later wipes the filesystem.
+
+### Session log — the record you sync against video
+
+`logfile.h` / `logfile.cpp`. A CSV per session, created at the **first event** of a session so that
+idly opening the app never leaves an empty file behind. The path is kept in NVS alongside the
+counters, so leaving the app and coming back appends to the same game; only **NEW SESSION** starts
+a new file. Old files are never deleted, including by reset.
+
+```
+utc,local,session_clock,session_ms,goalie,event,saves,goals,poss_us_ms,poss_them_ms
+2026-08-16T15:08:14Z,2026-08-16 10:08:14,00:17,17918,-,PAUSE,,,7567,10351
+2026-08-16T15:08:18Z,2026-08-16 10:08:18,00:17,17918,-,RESUME,,,7567,10351
+2026-08-16T15:08:18Z,2026-08-16 10:08:18,00:17,17975,HOME,SAVE,4,1,7567,10408
+```
+
+Design rules, each of which was a bug first:
+
+- **The file is closed after every write.** The power button is PMIC-wired, so a session can end at
+  any instant with no warning, and a file left open loses its tail.
+- **Both UTC and local time on every row.** The RTC stores UTC; video files are stamped in local
+  time. The session clock is there too, so a row matches either a camera's timeline or the number
+  that was on the screen.
+- **Removals are their own rows** (`SAVE_REMOVED`, `GOAL_REMOVED`), never edits. The log is an
+  append-only journal of what happened, corrections included — a row that quietly vanished would be
+  impossible to reconcile against video.
+- **`RESUME` must be logged when an event auto-starts a stopped clock**, not only on an explicit
+  unpause. Without it the file shows two `PAUSE` rows in a row with the session clock inexplicably
+  advanced between them.
+- **Clock events write empty count fields, not `0,0`.** They belong to no goalie, and zeros make
+  the counts look like they reset mid-game to anything plotting them.
+
+Download is over Wi-Fi — the `SESSION LOGS` app (`app_logs.cpp`) joins the network in `config.h`,
+serves a file index on port 80, and shows its IP on screen. Read-only on purpose: the one
+irreversible thing it could offer is destroying a game that has not been exported yet.
 
 On boot, if NVS says a session was running, offer **Resume / Discard** rather than silently
 starting fresh. A double-press of the power button mid-game must not cost the count.
@@ -171,37 +214,74 @@ wall-clock, so pauses between drills or between periods do not inflate the shot 
 | 1c | GoPro BLE HiLight — every shot tags the moment in the recording | **done, verified on a HERO12** |
 | 1d | Launcher grew a BLE keyboard and a Claude buddy — see `ble.md`, `claude-buddy.md` | **done, both verified** |
 | 2 | Team modes — separate counters selected by screen orientation | **built; flip-switch and haptics untested on ice** |
+| 2b | Time of possession — the same flip splits playing time between the teams | **built, verified against a real session log** |
 | 3 | Session lifecycle — explicit stop, end-of-session summary screen, per-period splits | not started |
-| 4 | History — per-session files on FATFS, review previous sessions on-device | not started |
-| 5 | Export — Wi-Fi SoftAP serving CSV at `192.168.4.1`, the pattern the factory firmware uses | not started |
+| 4 | History — per-session CSV on FFat | **done, verified on device** |
+| 4b | Review previous sessions **on-device** | not started — files come off over Wi-Fi instead |
+| 5 | Export — Wi-Fi serving CSV, file index on port 80 | **done, verified: joins the LAN in `config.h` as a station** |
+| 5b | SoftAP export, for a rink with no usable Wi-Fi | not started |
 | 6 | Power tuning — measured runtime, dim/blank policy, verify a 90-minute session | not started |
 
 The counter is worth using for a real practice before any of the rest. The things most likely to be
 wrong are the haptic vocabulary and whether the number is readable at a glance — only ice time will
 tell.
 
-## Team modes — open design question
+## Team modes — decided and built
 
-The intent: track **two goalies** in one session — your son's team and the opposition's — with the
-device's **orientation** selecting which counter is live.
+Two goalies in one session, with the device's **orientation** selecting which counter is live.
 
-This is a good idea and the IMU supports it cleanly (`az = +1.01` face up, verified; `az < -0.8` is
-a reliable face-down test). But "up" and "down" have two very different readings, and they lead to
-different implementations:
+**Face up / face down won**, despite the objection below. The visibility problem is real — you
+cannot see the screen face down — so it was answered rather than avoided:
 
-| Reading | Mechanism | Problem |
+- The haptic vocabulary carries the mode. Switching buzzes a **mirror-image pattern**
+  (`BUZZ_MODE_HOME` is LONG-short, `BUZZ_MODE_AWAY` is short-LONG), and every press keeps its usual
+  pattern, so face-down counting is confirmed by feel alone.
+- **The layout never changes.** HOME stays the big number whichever mode is live, so a glance back
+  always finds the same thing in the same place.
+
+The rejected alternative, for the record:
+
+| Reading | Mechanism | Why not |
 |---|---|---|
-| **Face up / face down** | `az` sign | **You cannot see the screen when it is face down.** You would be counting blind for one of the two teams. |
-| **Rotated 180 degrees** | `ax` or `ay` sign while held upright | Both orientations are readable; the display flips with the device. Physically a natural "flip it over to switch sides" gesture. |
+| **Rotated 180 degrees** | `ax`/`ay` sign while held upright | Both orientations readable, but the gesture is ambiguous against simply tilting the device while watching play, and it competes with holding it at a natural angle. |
 
-The second reading is the one that works while watching a game. The first has a fundamental
-visibility problem that no amount of implementation care fixes.
+The switch has **hysteresis and a dwell time**: `az >= +0.6` selects HOME, `az <= -0.6` selects OPP,
+anything between holds the current mode, and the new attitude must persist for **500 ms** before it
+takes. Without both, setting the device on the bench or picking it up moves shots onto the wrong
+goalie — and a miscount you did not notice is worse than no count.
 
-Either way the data model is the same — two independent `{saves, goals}` pairs plus a live team
-selector — and the switch itself needs **hysteresis and a dwell time** (say, held past the
-threshold for 1 s) so that setting the device down or picking it up does not silently change which
-team is being counted. Switching teams must also give a **distinct haptic**, because a silent
-switch means shots landing on the wrong goalie without the operator noticing.
+## Time of possession
+
+The same flip splits playing time between the teams, so possession costs the operator **no extra
+input**:
+
+| Screen | Goalie counted | Puck credited to |
+|---|---|---|
+| **UP** | HOME — your goalie, under pressure | **OPP** |
+| **DOWN** | OPP | **US** |
+
+It accrues only while the session clock runs, so whistles land on neither side. The display shows
+both percentages with the **live side lit**, which doubles as confirmation that a flip actually
+took; when paused, neither is lit, because nothing is accruing.
+
+Implementation notes that matter:
+
+- Stored as a persisted base plus a live segment, the same shape as `elapsedMs`, so a redraw never
+  mutates state to read a current value.
+- The live segment must be folded into its bucket **before `g_team` changes**, or the time just
+  played is credited to the side taking over.
+- One percentage is rounded and the other derived as `100 - u`. Rounding both independently can
+  display 51% against 50%, which reads as a broken display.
+- The invariant `poss_us_ms + poss_them_ms == session_ms` should hold on every logged row. It is
+  the cheapest possible check that the accounting is right, and it held on all 20 rows of the first
+  real session.
+
+**The known weakness is the operator, not the code.** Possession only measures the flipping. The
+500 ms dwell credits each change of possession to the previous side for up to half a second —
+symmetric, so it largely cancels — but a stretch of play where the device is not being turned is
+silently credited to whoever was last live. Whether flipping continuously is sustainable while
+actually watching a game is unproven; if it is not, the fallback is a button or touch zone for
+possession instead of orientation.
 
 ---
 
@@ -235,8 +315,9 @@ Worth prototyping only once the basic count is proven in a real game — and pro
 
 1. **How is it held or mounted** — in hand, on a lanyard, magnetically stuck to something on the
    bench? Changes screen rotation and how discoverable the buttons are by feel.
-2. **Does the data need to leave the device**, or is reading the number at the end enough? Phase 4
-   is only worth building if the answer is the former.
+2. ~~**Does the data need to leave the device**, or is reading the number at the end enough?~~
+   **Answered: it does.** The driving use is syncing the counts to video, which needs a timestamped
+   event log off the device. Built as phases 4 and 5.
 3. **One goalie or several?** A session tied to a named goalie needs setup input; an anonymous
    session does not.
 4. **Periods.** Does the count need to split by period, or is a session total enough for v1?

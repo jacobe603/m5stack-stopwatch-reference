@@ -25,6 +25,9 @@
 #include "hid.h"
 #include "buddy.h"
 #include "ble_core.h"
+#include "logfile.h"
+
+#include <time.h>
 
 #if __has_include("config.h")
   #include "config.h"
@@ -32,6 +35,9 @@
 #ifndef HID_DEVICE_NAME
   // Must start with "Claude" for the Claude desktop picker to show it.
   #define HID_DEVICE_NAME "Claude StopWatch"
+#endif
+#ifndef TZ_POSIX
+  #define TZ_POSIX "UTC0"
 #endif
 
 // --- Registry --------------------------------------------------------------
@@ -44,6 +50,7 @@ const App* const APPS[] = {
   &APP_GOPRO,
   &APP_HID,
   &APP_BUDDY,
+  &APP_LOGS,
   &APP_SETTINGS,
 };
 constexpr int APP_COUNT = sizeof(APPS) / sizeof(APPS[0]);
@@ -156,7 +163,41 @@ void setup() {
 
   // The RTC is treated as UTC throughout; local time comes from the POSIX TZ
   // rule applied at display time, so DST is handled without a re-sync.
+  //
   M5.Rtc.setSystemTimeFromRtc();
+
+  // The TZ rule is installed HERE, and the order is not negotiable.
+  //
+  // Two reasons it has to be at boot at all: configTzTime() in the Wi-Fi app
+  // sets TZ as a side effect, so without this, local time silently equals UTC
+  // on any boot where you have not run a sync.
+  //
+  // And it has to come AFTER setSystemTimeFromRtc(), because that function
+  // forces TZ=GMT0 so mktime() reads the RTC as UTC, then restores the old
+  // value WITHOUT calling tzset() again (M5Unified RTC_Class.cpp) - so the C
+  // library goes on using GMT0 no matter what the variable says. Setting TZ
+  // before that call looks correct and does nothing.
+  setenv("TZ", TZ_POSIX, 1);
+  tzset();
+
+  // Mount the log filesystem at boot. A virgin ffat partition has to be
+  // formatted on first use, and that cost must not land on the first save of a
+  // game - which is where a lazy mount would put it.
+  Serial.printf("FFat:       %s\n", logfile::begin() ? "mounted" : "UNAVAILABLE");
+
+  // Print the clock at boot. Session logs are only as useful as their
+  // timestamps, and a wrong RTC is invisible until you open a CSV and find it
+  // stamped decades away - so surface it where it gets noticed.
+  {
+    const time_t now = time(nullptr);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    char when[32];
+    strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &lt);
+    Serial.printf("Clock:      %s local%s\n", when,
+                  (lt.tm_year + 1900 < 2020 || lt.tm_year + 1900 > 2040)
+                      ? "   <-- IMPLAUSIBLE, run the WI-FI TIME app" : "");
+  }
 
   M5.Display.setBrightness(loadBrightness());
 

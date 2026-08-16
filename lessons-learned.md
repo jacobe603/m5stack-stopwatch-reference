@@ -378,3 +378,104 @@ test.
 It also surfaced a consequence worth planning for: **a global hook applies to the session doing the
 development.** With the device connected, every build command would have blocked on a button press.
 Stop the daemon while working on the thing the daemon depends on.
+
+---
+
+## 2026-08-16 — possession, session logs, and two clock bugs that hid each other
+
+### A success test that cannot fail is not a test
+
+The Wi-Fi time app decided NTP had replied by asking whether the clock now read later than 2020:
+
+```cpp
+const time_t now = time(nullptr);
+if (now > 1600000000) {   // "anything past 2020 means SNTP replaced the default"
+```
+
+That reasoning holds only if the clock starts at the 1970 epoch. It does not — `setup()` seeds the
+system clock **from the RTC**. A device whose RTC read **2092** passed the test on the first loop
+iteration: the app immediately wrote the bogus time straight back into the RTC, buzzed, displayed
+`TIME SET`, and powered the radio down having never sent a packet.
+
+So the app that exists to fix the clock was the thing corrupting it, and it reported success every
+time. It went unnoticed because nothing downstream used the timestamp until the session log did.
+
+The fix is to ask the component that actually knows:
+
+```cpp
+#include <esp_sntp.h>
+if (esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) { ... }
+```
+
+Two general lessons, the second more valuable than the first:
+
+- **Never infer that an operation succeeded from a side effect that could already be true.** A
+  proxy for success that is satisfied by the failure state is worse than no check.
+- **A failure path that has never been observed is not known to work.** The correct sync had never
+  been seen to fail, so the timeout branch — `no NTP reply` — had never once executed.
+
+### `setSystemTimeFromRtc()` leaves the timezone set to GMT0
+
+Session log rows came out with `local` identical to `utc`. The TZ rule was being installed at boot,
+before `M5.Rtc.setSystemTimeFromRtc()`. That function (M5Unified `RTC_Class.cpp:193-202`) forces
+`TZ=GMT0` so `mktime()` reads the RTC as UTC, then restores the previous value:
+
+```cpp
+char *oldtz = getenv("TZ");
+setenv("TZ", "GMT0", 1);
+tzset();
+now.tv_sec = mktime(&t_st);
+if (oldtz) { setenv("TZ", oldtz, 1); }   // <-- no tzset() after this
+```
+
+It never calls `tzset()` again, so the C library keeps using the GMT0 it last computed no matter
+what the environment variable now says. (The saved `oldtz` pointer is also into the environment
+that `setenv` just rewrote, which is its own problem.)
+
+**Install TZ after `setSystemTimeFromRtc()`, never before.** Setting it before looks correct, reads
+correctly, and does nothing.
+
+Worth noting how this compounded with the bug above: a wrong clock and a wrong timezone are hard to
+tell apart from one bad timestamp, and fixing either alone still leaves the log wrong. What
+separated them was arithmetic — once local read 21:25 against a UTC of 03:25, the offset was
+exactly 6 h, which is correct CST, proving the timezone was fine and the date was not.
+
+### A log with no RESUME row cannot be reconciled
+
+The counter deliberately auto-starts its clock on the first event, because requiring an explicit
+start is friction that gets forgotten. That path did not log anything, so a real session produced:
+
+```
+21:26:33  PAUSE   27623
+21:26:36  SAVE    27627
+21:26:40  PAUSE   31794     <-- 4.2 s of session clock elapsed since the save
+```
+
+Two `PAUSE` rows in a row, the clock advanced between them, and nothing saying when play restarted.
+**Every state transition needs a row, including the ones that happen as a side effect of something
+else.** Implicit state changes are exactly the ones a log has to make explicit.
+
+### Zero is not the same as not-applicable
+
+`PAUSE` rows were written with `saves=0,goals=0` because the fields had to hold something. Those
+events belong to no goalie, so anything plotting saves over time would see the count crash to zero
+mid-game and recover. Non-shot rows now write **empty fields**. In a CSV, blank means "no value";
+`0` is a claim.
+
+### Check an invariant instead of eyeballing the data
+
+Possession is split between two buckets that only accrue while the clock runs, which makes
+`poss_us_ms + poss_them_ms == session_ms` true on every row by construction. Verifying that on all
+20 rows of the first real session — including rows where the device was flipped mid-interval, where
+the split was 2260/960 ms of a 3220 ms gap — proved the accounting in a way that reading numbers
+never would.
+
+### `capture.py` now survives the port disappearing
+
+The board provides its own USB-Serial/JTAG, so a reset takes the COM port down and any held handle
+dies. Since the launcher prints only from `setup()`, the interesting output exists **only** if you
+are already capturing when the board restarts — which the tool could not do. It now waits for the
+port to come back and carries on until its time budget expires.
+
+The old "no data received" message assumed one cause (ROM download mode) when there are two, and
+the second is far more common: **the sketch is running fine and simply has nothing to say.**

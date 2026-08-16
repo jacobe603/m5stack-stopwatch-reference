@@ -26,6 +26,20 @@
 // shots onto the wrong goalie, and a miscount you did not notice is worse than
 // no count at all.
 //
+// --- Time of possession -----------------------------------------------------
+//
+// The same flip also splits playing time between the teams, so possession
+// costs the operator no extra input. Screen UP means my goalie is under
+// pressure, which means THE OTHER TEAM has the puck; screen DOWN means we are
+// attacking. It accrues only while the session clock runs, so whistles do not
+// land on either side.
+//
+// It is only as good as the flipping: the orientation switch needs a 500 ms
+// dwell before it takes, so each change of possession is credited to the
+// previous side for up to half a second. That bias is symmetric and roughly
+// cancels over a period, but a stretch of play where the device is not being
+// turned is simply not being measured.
+//
 // Controls (identical in both modes):
 //   BtnA (left / thumb)        click -> SAVE   hold -> REMOVE a save
 //   BtnB (right / forefinger)  click -> GOAL   hold -> REMOVE a goal
@@ -35,6 +49,7 @@
 #include "apps.h"
 #include "ui.h"
 #include "gopro.h"
+#include "logfile.h"
 #include <Preferences.h>
 
 namespace {
@@ -54,20 +69,33 @@ constexpr float ORIENT_DOWN  = -0.60f;
 constexpr uint32_t ORIENT_DWELL_MS = 500;   // must hold the new attitude
 constexpr uint32_t ORIENT_POLL_MS  = 100;
 
+// Possession buckets. The flip that picks the goalie already says who has the
+// puck, so this needs no extra input: if my goalie is under pressure (screen
+// up), the other team has it. Indices are deliberately NOT the TEAM_* ones -
+// possession is credited to the opposite side from the goalie being counted,
+// and reusing the same index would make that inversion invisible.
+constexpr uint8_t POSS_US   = 0;   // my team attacking   - screen DOWN
+constexpr uint8_t POSS_THEM = 1;   // my goalie pressured - screen UP
+
 struct Persist {
   uint8_t  version;
   uint16_t saves[2];
   uint16_t goals[2];
   uint32_t elapsedMs;
+  uint32_t possMs[2];    // time of possession, indexed by POSS_*
   uint8_t  logN[2];
   uint8_t  log[2][MAX_LOG];
 };
 
-constexpr uint8_t PERSIST_VERSION = 2;
+constexpr uint8_t PERSIST_VERSION = 3;
 
 Preferences prefs;
 Persist  g_st{};
 uint8_t  g_team = TEAM_HOME;
+
+// Path of this session's CSV on FFat, "" until the first event opens one.
+// Kept in NVS too, so re-entering the app resumes the same file.
+char     g_logPath[48] = "";
 
 bool     g_running   = false;
 uint32_t g_runStart  = 0;
@@ -87,12 +115,37 @@ uint32_t elapsedNow() {
   return g_running ? g_st.elapsedMs + (millis() - g_runStart) : g_st.elapsedMs;
 }
 
+// --- Time of possession ----------------------------------------------------
+// Accrues ONLY while the session clock runs, to whichever side the device is
+// currently facing. Same shape as elapsedMs: a persisted base plus a live
+// segment, so a redraw never has to mutate state to read a current value.
+
+uint32_t g_possStart = 0;
+
+inline uint8_t possBucket() { return (g_team == TEAM_HOME) ? POSS_THEM : POSS_US; }
+
+uint32_t possNow(uint8_t b) {
+  return (g_running && possBucket() == b) ? g_st.possMs[b] + (millis() - g_possStart)
+                                          : g_st.possMs[b];
+}
+
+// Folds the live segment into its bucket and opens a new one. Idempotent, so
+// it is safe before any write or mode change - and it MUST run before g_team
+// moves, or the segment lands on the side that did not play it.
+void possFlush() {
+  if (!g_running) return;
+  const uint32_t now = millis();
+  g_st.possMs[possBucket()] += now - g_possStart;
+  g_possStart = now;
+}
+
 // --- Persistence -----------------------------------------------------------
 // Written on every single event. A session is 150-odd bytes; NVS wear
 // levelling on a 16 MB part handles thousands of writes a day without concern.
 // Losing a count because we batched writes would be far worse.
 
 void save() {
+  possFlush();   // the live possession segment must reach NVS with the counts
   const uint32_t held = g_st.elapsedMs;
   g_st.elapsedMs = elapsedNow();
   prefs.putBytes("state", &g_st, sizeof(g_st));
@@ -116,9 +169,36 @@ void resetSession() {
   g_st = Persist{};
   g_st.version = PERSIST_VERSION;
   g_running = false;
+  // Forget the log path, so the next event opens a NEW file. The old CSV is
+  // deliberately left on the filesystem - a new session must never be able to
+  // destroy a game that has not been downloaded yet.
+  g_logPath[0] = '\0';
   prefs.clear();
   save();
 }
+
+// --- Session log -----------------------------------------------------------
+// A CSV per session on FFat, for syncing the counts to video. The path lives
+// in NVS alongside the counters (g_logPath, declared with the other state
+// above) so that leaving the app and coming back APPENDS to the same game
+// rather than starting a second file for it.
+
+void logRow(const char* type, const char* goalie, int32_t sv, int32_t ga) {
+  // The file is created lazily, at the first thing worth recording, so idly
+  // opening the app never leaves an empty session behind.
+  if (!g_logPath[0]) {
+    const char* p = logfile::startSession();
+    if (!p[0]) return;                      // no filesystem - counting goes on
+    strncpy(g_logPath, p, sizeof(g_logPath) - 1);
+    prefs.putString("logf", g_logPath);
+    logfile::append(g_logPath, {"START", "-", 0, -1, -1, 0, 0});
+  }
+  possFlush();   // so the possession columns are current as of this row
+  logfile::append(g_logPath, {type, goalie, elapsedNow(), sv, ga,
+                              g_st.possMs[POSS_US], g_st.possMs[POSS_THEM]});
+}
+
+inline const char* teamName(uint8_t t) { return t == TEAM_HOME ? "HOME" : "OPP"; }
 
 // --- Event handling --------------------------------------------------------
 
@@ -137,6 +217,13 @@ void ensureRunning() {
   if (!g_running) {
     g_running = true;
     g_runStart = millis();
+    g_possStart = g_runStart;   // possession only ever accrues with the clock
+
+    // An event that restarts a stopped clock is a RESUME, and the log has to
+    // say so. Without this the file shows two PAUSE rows in a row with the
+    // session clock inexplicably advanced between them, and nothing to tell a
+    // reader when play actually restarted.
+    if (g_logPath[0]) logRow("RESUME", "-", -1, -1);
   }
 }
 
@@ -154,6 +241,12 @@ void addEvent(uint8_t type) {
   // blocks, fails, or the camera is asleep, the number on screen is already
   // safe in NVS.
   if (gopro::isReady()) gopro::hilight();
+
+  // Log after the HiLight for the same reason the count is saved before it:
+  // the tag wants to land as close to the button press as possible, and a
+  // FATFS write is the slowest thing on this path.
+  logRow(type == EV_SAVE ? "SAVE" : "GOAL", teamName(g_team),
+         g_st.saves[g_team], g_st.goals[g_team]);
 
   ui::buzz(type == EV_SAVE ? ui::BUZZ_TICK : ui::BUZZ_DOUBLE);
   ui::flash(type == EV_SAVE ? ui::COL_SAVE : ui::COL_GOAL);
@@ -180,6 +273,11 @@ void removeEvent(uint8_t type) {
   }
 
   save();
+  // Removals get their own row rather than editing the file. The log is an
+  // append-only journal of what happened, including the corrections - a row
+  // that quietly vanished would be impossible to reconcile against video.
+  logRow(type == EV_SAVE ? "SAVE_REMOVED" : "GOAL_REMOVED", teamName(g_team),
+         g_st.saves[g_team], g_st.goals[g_team]);
   ui::buzz(ui::BUZZ_LONG);
   ui::flash(ui::COL_WARN);
   g_dirty = true;
@@ -187,13 +285,20 @@ void removeEvent(uint8_t type) {
 
 void togglePause() {
   if (g_running) {
+    possFlush();   // credit the segment played before the whistle
     g_st.elapsedMs += millis() - g_runStart;
     g_running = false;
   } else {
     g_runStart = millis();
+    g_possStart = g_runStart;
     g_running = true;
   }
   save();
+  // Stoppages are part of syncing to video: without them a gap in the session
+  // clock looks like a gap in the game.
+  if (g_logPath[0]) {
+    logRow(g_running ? "RESUME" : "PAUSE", "-", -1, -1);
+  }
   ui::buzz(ui::BUZZ_RAMP);
   g_dirty = true;
 }
@@ -227,6 +332,7 @@ void serviceOrientation() {
   }
   if (millis() - g_pendingSince < ORIENT_DWELL_MS) return;
 
+  possFlush();   // MUST precede the switch: credit the puck to whoever had it
   g_team = want;
   g_pendingTeam = -1;
   ui::buzz(g_team == TEAM_HOME ? ui::BUZZ_MODE_HOME : ui::BUZZ_MODE_AWAY);
@@ -296,15 +402,53 @@ void drawMain() {
   if (shotsOf(TEAM_HOME) >= 5) {
     char pct[16];
     const float p = (float)g_st.saves[TEAM_HOME] / (float)shotsOf(TEAM_HOME);
-    snprintf(pct, sizeof(pct), ".%03d", (int)(p * 1000.0f + 0.5f));
+    const int mil = (int)(p * 1000.0f + 0.5f);
+    // Hockey writes this as ".917" and a clean sheet as "1.000" - the leading
+    // dot is dropped only at 1.000. Formatting ".%03d" regardless renders a
+    // perfect sheet as ".1000", which at a glance reads as .100: the best
+    // possible number shown as the worst.
+    if (mil >= 1000) snprintf(pct, sizeof(pct), "1.000");
+    else             snprintf(pct, sizeof(pct), ".%03d", mil);
     ui::text(pct, 324, ui::COL_ACCENT, &fonts::Font4, 1);
+  }
+
+  // Time of possession. Only the side currently accruing is lit, so a glance
+  // confirms the flip actually took - and with the clock paused NEITHER is,
+  // because nothing is accruing. Dim by default: this is context for the
+  // counts above, not a number to be read mid-play.
+  {
+    const uint32_t us = possNow(POSS_US), them = possNow(POSS_THEM);
+    const uint32_t tot = us + them;
+    char pu[16], pt[16];
+    if (tot < 1000) {
+      // Under a second of play. A percentage here would swing wildly and mean
+      // nothing, which is the same mistake as showing ".000" after one goal.
+      snprintf(pu, sizeof(pu), "US --");
+      snprintf(pt, sizeof(pt), "OPP --");
+    } else {
+      // Round ONE side and derive the other. Rounding both independently can
+      // put 51% next to 50%, which reads as a broken display.
+      const unsigned u = (unsigned)(((uint64_t)us * 100 + tot / 2) / tot);
+      snprintf(pu, sizeof(pu), "US %u%%", u);
+      snprintf(pt, sizeof(pt), "OPP %u%%", 100 - u);
+    }
+    const uint8_t live = possBucket();
+    M5.Display.setFont(&fonts::Font2);
+    M5.Display.setTextSize(1);
+    M5.Display.setTextDatum(middle_center);
+    M5.Display.setTextColor(
+        (g_running && live == POSS_US) ? ui::COL_ACCENT : ui::COL_DIM, ui::COL_BG);
+    M5.Display.drawString(pu, ui::CX - 62, 350);
+    M5.Display.setTextColor(
+        (g_running && live == POSS_THEM) ? ui::COL_ACCENT : ui::COL_DIM, ui::COL_BG);
+    M5.Display.drawString(pt, ui::CX + 62, 350);
   }
 
   // Opponent block: always visible, deliberately secondary. Highlighted only
   // while it is the active counter, which is also the state you would see if
   // you flipped up mid-dwell.
   const bool oppActive = (g_team == TEAM_OPP);
-  M5.Display.drawFastHLine(ui::CX - 120, 362, 240, 0x2104);
+  M5.Display.drawFastHLine(ui::CX - 120, 366, 240, 0x2104);
 
   char opp[48];
   snprintf(opp, sizeof(opp), "OPP %u   %u-%u",
@@ -326,6 +470,9 @@ void drawMain() {
 void onEnter() {
   prefs.begin("shotcnt", false);
   load();
+  // Resume this session's log file if there is one. Without this, stepping out
+  // to check the GoPro and coming back would split one game across two CSVs.
+  if (prefs.getString("logf", g_logPath, sizeof(g_logPath)) == 0) g_logPath[0] = '\0';
   g_team = TEAM_HOME;
   g_pendingTeam = -1;
   g_prompt = (totalShots() > 0);
@@ -380,6 +527,7 @@ void onLoop() {
 
 void onExit() {
   if (g_running) {
+    possFlush();
     g_st.elapsedMs += millis() - g_runStart;
     g_running = false;
   }

@@ -1,3 +1,7 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
 # M5Stack StopWatch — Project Reference
 
 Reference folder for building apps on the **M5Stack StopWatch (SKU C152)** — ESP32-S3R8 driving a
@@ -9,14 +13,126 @@ audio in/out, a vibration motor and a 450 mAh battery.
 This file is the entry point. It carries the facts that must never be re-derived. Detail lives in the
 files listed at the bottom — read them lazily, when the task needs them.
 
-> **Validation status: PARTIALLY VERIFIED ON HARDWARE (2026-08-15).**
-> `validate/validate.ino` ran on a real device and settled six of nine open questions — see the
-> readout below. Three remain open because they need physical interaction: touch coordinate
-> coverage, button identification, and IMU axis orientation.
+> **Validation status: VERIFIED ON HARDWARE (2026-08-15).**
+> `validate/validate.ino` ran on a real device and closed all nine original open questions — see the
+> readout below — including the three that needed physical interaction (touch coverage, button
+> identification, IMU axis orientation).
 > Everything else is traced to a primary source — the official C152 datasheet PDF (rev 2026-08-11,
 > in `docs/`), the M5Stack Arduino core `boards.txt`/variant installed on this machine, or the
 > M5GFX / M5Unified source that drives this board. Items still marked **UNVERIFIED** are the ones
 > most likely to bite.
+
+---
+
+## Build, flash, verify
+
+`arduino-cli.exe` is installed but **not on PATH**. Prefix a PowerShell session with:
+
+```powershell
+$env:PATH = "C:\Program Files\Arduino CLI;$env:PATH"
+```
+
+| Task | Command |
+|---|---|
+| Compile the app | `arduino-cli compile --fqbn m5stack:esp32:m5stack_stopwatch --build-path .build launcher` |
+| Compile **and** flash | same, plus `--upload -p COM5` |
+| Flash an existing build | `arduino-cli upload --fqbn m5stack:esp32:m5stack_stopwatch -p COM5 launcher` |
+| Find the port | `arduino-cli board list` — this machine is **COM5** (`VID_303A&PID_1001`) |
+| Read serial | `python tools/capture.py --port COM5 --seconds 20` |
+| Hardware validation sketch | same two commands with `validate` in place of `launcher` |
+
+**Always pass `--build-path .build`** (gitignored). Measured on this machine, 2026-08-16: a cold
+build of `launcher/` takes **451 s**, an incremental no-op rebuild in the same path **39 s**. Without
+it every compile is a cold one, because `arduino-cli`'s default temp build directory is not reused
+across invocations. Budget for the cold build the first time after a clean, and batch edits rather
+than recompiling to check each one.
+
+**There is no test suite, and there cannot be a useful one off-device.** Verification is: compile,
+flash, run, read the serial capture — then physically press the thing. Anything involving buttons,
+touch, the IMU or haptics is only "verified" once a person has confirmed it on the device.
+
+**Use `tools/capture.py`, never `arduino-cli monitor`.** pyserial and `arduino-cli monitor` assert
+DTR/RTS on open, which on this board's native USB-Serial/JTAG requests the ROM bootloader: the
+sketch stops and serial goes silent, and *attaching the monitor is what caused it*. `capture.py`
+clears `dtr`/`rts` before opening. Never pass its `--reset` flag. If the board goes quiet with a
+flashing green LED it is in download mode — **short-press the power button**; nothing sent over USB
+gets it out, and uploads still succeed there, so a successful flash proves nothing.
+
+Board-menu defaults are all correct (OPI PSRAM, QIO 80 MHz, 16 MB, CDC on boot,
+`app3M_fat9M_16MB` = 3 MB app / 9.9 MB FATFS). Do not pass board options unless correcting a wrong
+IDE setting. Libraries: **M5Unified 0.2.19** (pulls M5GFX 0.2.26), **NimBLE-Arduino 2.5.1**,
+**ArduinoJson 7.4.3** — `validate/` needs only the first. Never add `M5PM1` / `M5IOE1`; both are
+vendored inside M5Unified and adding them invites duplicate symbols.
+
+### `launcher/config.h` is gitignored
+
+Wi-Fi credentials, the POSIX TZ rule, and the HID string live there; copy `config.h.example` to
+create it. The sketch compiles without it (`#if __has_include("config.h")`), so a fresh clone
+builds and the Wi-Fi app just reports "not configured". `HID_DEVICE_NAME` **must start with
+`Claude`** — the Claude desktop device picker filters its scan list on that prefix, and NimBLE has
+one global device name shared by the keyboard and the buddy.
+
+---
+
+## Code architecture — `launcher/`
+
+One Arduino sketch (~3.4k lines): a shell, a shared services layer, and seven apps.
+
+**The app shell — `apps.h` + `launcher.ino`.** An app is a `struct App`: metadata plus three
+function pointers, `onEnter` / `onLoop` / `onExit`. No virtual dispatch, no dynamic allocation —
+the registry is the static `APPS[]` table in `launcher.ino`, so adding an app is one table entry
+plus one `.cpp` defining `extern const App APP_X`. `onLoop` runs after `M5.update()` (button and
+touch state is fresh) and must not block.
+
+**The launcher owns `loop()` and runs background services regardless of which app is open.**
+`gopro::service()` (keep-alive, auto-reconnect) and `buddy::service()` (BLE link, protocol) are
+driven from the launcher, not from their apps, so links survive app switching and the shot counter
+never touches BLE plumbing. Both expose one-shot `take*Event()` accessors that the launcher turns
+into haptics; an arriving Claude permission prompt also calls `requestApp(&APP_BUDDY)` to seize the
+screen, because an unanswered prompt blocks the session at the other end.
+
+**`ui.h` / `ui.cpp` — drawing and haptic vocabulary.** Verified geometry constants, the dark
+AMOLED palette, and a **non-blocking** buzz state machine serviced from the main loop (never
+`delay()` in an input handler). Two rules that were bugs first: the flash ring (`FLASH_R0/R1`) and
+the battery arc (`BATT_R0/R1`) must occupy **disjoint radial bands**, and any full-screen redraw
+must end with `ui::flashRedraw()` or it erases a still-live flash. The haptic patterns are a real
+interface — face-down operation has no screen — so keep them distinguishable *by feel*.
+
+**`ble_core.h` — one NimBLE stack, three consumers in two roles.** GoPro is a central; the HID
+keyboard and the Claude buddy are peripherals. `NimBLEDevice::init()`/`deinit()` are global, so the
+stack is **reference counted**: up on the first `acquire()`, down only on the last `release()`.
+Three ordering rules, each of which fails intermittently and remotely when violated:
+
+- Every GATT service must be registered **before the server starts** — `setup()` calls
+  `hid::registerGatt()` and `buddy::registerGatt()` at boot. A service added later may never
+  register, and the peer just reports the characteristic missing.
+- `blecore::setName()` must run before the first `acquire()`; the name is baked in at `init()`.
+- Advertising is built centrally, because an advertisement is **31 bytes** and a 128-bit UUID plus
+  a long name silently overflows it. Service UUIDs go in the advertisement, the name in the scan
+  response.
+
+**Persistence is NVS via `Preferences`,** in two namespaces: `sys` (brightness, `hidauto`) and
+`shotcnt` (a versioned `Persist` struct plus the active log path). The shot counter writes on
+**every single event** — the power button is PMIC-wired, so there is no shutdown callback to save
+from. Changing `Persist` means bumping `PERSIST_VERSION`, which **discards any in-progress session**
+on the next boot; warn before flashing such a build.
+
+**`logfile.*` — session CSVs on the 9.9 MB `ffat` partition,** mounted at boot in `setup()` (a
+virgin partition needs formatting, and that cost must not land on the first save of a game). One
+file per session, closed after every write. `app_logs.cpp` serves them over Wi-Fi. Rows carry both
+UTC and local time: the RTC stores UTC, video files are stamped local.
+
+**Two clock traps, both of which shipped and corrupted timestamps.** `setenv("TZ",…)` + `tzset()`
+must come **after** `M5.Rtc.setSystemTimeFromRtc()` — that function forces `TZ=GMT0` and restores
+the old value without calling `tzset()`, so setting TZ first silently does nothing. And never infer
+an NTP sync succeeded from the clock "looking recent"; the system clock is seeded from the RTC, so
+a wrong RTC passes that test instantly. Ask `esp_sntp_get_sync_status()`. See `lessons-learned.md`.
+
+**`tools/claude_cli_bridge.py`** is the counterpart for the Claude Code CLI, which has no native
+BLE: a daemon holding one persistent BLE link, answering `PreToolUse` hooks over localhost. It
+fails safe — no answer means *no decision*, never `escalate`, so a daemon that is down cannot start
+overriding the user's own allow rules. Only one central at a time: Claude Desktop's Hardware Buddy
+and this daemon cannot both be connected.
 
 ---
 
@@ -226,7 +342,7 @@ for the battery-runtime figures, which are still arithmetic rather than metered.
 | `lessons-learned.md` | Running log of what actually bit us, and why |
 | `references.md` | Annotated links: official docs, datasheets, protocols, community projects |
 | `README.md` | Public-facing overview: apps, verified status, known gaps |
-| `launcher/` | **The application.** App shell + shot counter, stopwatch, Wi-Fi time, settings |
+| `launcher/` | **The application.** App shell + shot counter, stopwatch, Wi-Fi time, GoPro, HID, buddy, session logs, settings |
 | `validate/` | Hardware validation sketch — run this first on a new device |
 | `tools/capture.py` | Bounded serial capture that does not trip download mode |
 | `tools/claude_cli_bridge.py` | Bridges Claude Code **CLI** permission prompts to the device over BLE |
@@ -250,6 +366,7 @@ auxiliary GPIO are deliberately out of scope for now.
 | BLE central (GoPro) | `ble.md` | **Yes — HERO12 verified end to end** | Yes (HiLight on every shot) |
 | BLE peripheral (HID keyboard) | `ble.md` | **Yes — Windows 11 verified** | Yes (types `HID_TEXT`) |
 | BLE peripheral (Claude buddy) | `claude-buddy.md` | **Yes — desktop + CLI, allow and deny** | Yes (sessions + approvals) |
+| FFat storage (9.9 MB) | `shot-counter.md` | **Yes — session CSVs written and downloaded** | Yes (session logs) |
 | Speaker + AW8737A amp | `audio.md` | **No** | No |
 | Microphone | `audio.md` | **No** | No |
 | IO expander (M5IOE1) | `hardware-specs.md` | Indirectly | Via M5Unified |

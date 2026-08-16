@@ -24,6 +24,7 @@
 
 #include <WiFi.h>
 #include <time.h>
+#include <esp_sntp.h>
 
 #if __has_include("config.h")
   #include "config.h"
@@ -112,6 +113,10 @@ void writeRtcFromSystem() {
 
 void serviceConnecting() {
   if (WiFi.status() == WL_CONNECTED) {
+    // Clear any COMPLETED left over from an earlier sync this boot, or the
+    // second sync would "succeed" instantly on the first one's result - the
+    // same false success this app just had to have fixed.
+    esp_sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
     // configTzTime installs the TZ rule AND starts SNTP in one call.
     configTzTime(TZ_POSIX, NTP_SERVER_1, NTP_SERVER_2);
     setStage(SYNCING, NTP_SERVER_1);
@@ -126,9 +131,14 @@ void serviceConnecting() {
 }
 
 void serviceSyncing() {
-  // Anything past 2020 means SNTP has replaced the epoch default.
-  const time_t now = time(nullptr);
-  if (now > 1600000000) {
+  // Ask SNTP whether it actually replied. DO NOT infer success from the clock
+  // "looking recent" - that was the original check (now > 2020) and it was
+  // silently wrong, because the system clock is seeded from the RTC at boot.
+  // A device whose RTC had lost its mind and read 2092 passed that test on the
+  // first iteration: the app wrote the bogus time straight back to the RTC,
+  // reported TIME SET, and powered the radio down without ever waiting for a
+  // packet. A sync that cannot fail is not a sync.
+  if (esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
     writeRtcFromSystem();
     g_stage = DONE;
     g_dirty = true;

@@ -68,4 +68,5 @@ extern const App APP_WIFI;
 extern const App APP_GOPRO;
 extern const App APP_HID;
 extern const App APP_BUDDY;
+extern const App APP_LOGS;
 extern const App APP_SETTINGS;

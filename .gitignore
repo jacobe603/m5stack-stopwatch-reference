@@ -3,6 +3,7 @@
 
 # Arduino / PlatformIO build output
 build/
+.build/
 .pio/
 *.elf
 *.bin
@@ -14,6 +15,9 @@ managed_components/
 sdkconfig
 sdkconfig.old
 dependencies.lock
+
+# Session logs downloaded off the device
+shots-*.csv
 
 # Flash dumps
 backup/

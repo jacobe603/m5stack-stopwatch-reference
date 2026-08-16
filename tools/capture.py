@@ -87,15 +87,41 @@ def main():
 
     chunks = []
     deadline = time.time() + args.seconds
+
+    # Survive the port vanishing. This board's USB-Serial/JTAG is provided by
+    # the ESP32-S3 itself, so a reset takes the COM port down with it and any
+    # held handle dies. That matters because the interesting output is the boot
+    # banner, which only exists if you are already capturing when the board
+    # restarts. So: on a drop, wait for the port to come back and carry on
+    # until the time budget runs out.
     while time.time() < deadline:
-        data = ser.read(4096)
+        try:
+            data = ser.read(4096)
+        except (serial.SerialException, OSError):
+            print("\n[port dropped - waiting for it to come back]", file=sys.stderr)
+            try:
+                ser.close()
+            except Exception:
+                pass
+            if not wait_for_port(args.port, timeout=max(0.0, deadline - time.time())):
+                break
+            try:
+                ser.open()
+                ser.reset_input_buffer()
+            except (serial.SerialException, OSError):
+                break
+            continue
+
         if data:
             text = data.decode("utf-8", errors="replace")
             chunks.append(text)
             sys.stdout.write(text)
             sys.stdout.flush()
 
-    ser.close()
+    try:
+        ser.close()
+    except Exception:
+        pass
 
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:
@@ -104,10 +130,14 @@ def main():
 
     if not chunks:
         print("\n[no data received]\n"
-              "  Most likely the board is in ROM download mode - check for a\n"
-              "  FLASHING GREEN LED. Uploads still succeed in that state, which\n"
-              "  makes it look like the sketch is fine when it never runs.\n"
-              "  Fix: SHORT-PRESS THE POWER BUTTON, then re-run this script.\n"
+              "  Two very different causes, so check which one this is:\n"
+              "  1. The sketch is RUNNING NORMALLY and simply has nothing to say.\n"
+              "     The launcher prints only from setup(), so a board that booted\n"
+              "     before you attached is silent forever. Restart it while this\n"
+              "     script is running - the capture now survives the port drop.\n"
+              "  2. The board is in ROM download mode - FLASHING GREEN LED. Uploads\n"
+              "     still succeed there, which makes it look like the sketch is fine\n"
+              "     when it never runs. Fix: SHORT-PRESS THE POWER BUTTON.\n"
               "  Do not use --reset; it puts the board back into download mode.",
               file=sys.stderr)
         return 2
