@@ -211,13 +211,29 @@ all and is the one to prefer; `type: "command"` runs the same script in `--clien
 fallback if the HTTP contract behaves differently than expected. The client mode does no Bluetooth
 and does not import bleak, so it cannot fail because of a missing dependency on the hook path.
 
+### Verified end to end, 2026-08-15
+
+Through real Claude Code tool calls, not a synthetic probe:
+
+| Button | Daemon log | Claude Code |
+|---|---|---|
+| LEFT | `Bash: allow` | command ran, output returned |
+| RIGHT | `Bash: deny` | **blocked** - `Denied on the StopWatch` |
+| (device absent) | `Bash: no opinion` | proceeded normally |
+
+The deny path is the half that matters, and it genuinely blocks: Claude Code surfaced the
+`permissionDecisionReason` string and never executed the command.
+
+Connection after the GATT fix: `connecting` -> `connected` in two seconds, **first attempt, zero
+characteristic-not-found errors**, against two failures before success beforehand.
+
 ### Decision mapping
 
 | Device | Hook output |
 |---|---|
 | `BtnA` -> `once` | `permissionDecision: "allow"` |
 | `BtnB` -> `deny` | `permissionDecision: "deny"` |
-| timeout / no device / daemon down | `permissionDecision: "escalate"` |
+| timeout / no device / daemon down | no decision (`{}`) - normal permission flow |
 
 The current hook schema is `hookSpecificOutput.permissionDecision`, **not** the flat
 `{"decision": ...}` the third-party project emits — that format is outdated and would be ignored.

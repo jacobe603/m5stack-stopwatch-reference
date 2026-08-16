@@ -244,11 +244,11 @@ auxiliary GPIO are deliberately out of scope for now.
 | Vibration motor | `power-management.md` | Yes | Yes |
 | Battery / PMIC (M5PM1) | `power-management.md` | Yes | Yes |
 | RTC (RX8130CE) | `wireless.md` | Yes | Yes |
-| IMU (BMI270) | this file | Yes | Not yet |
+| IMU (BMI270) | this file | Yes | **Yes** — shot counter team switch |
 | Wi-Fi | `wireless.md` | Radio confirmed; app untested | Yes |
 | BLE central (GoPro) | `ble.md` | **Yes — HERO12 verified end to end** | Yes (HiLight on every shot) |
 | BLE peripheral (HID keyboard) | `ble.md` | **Yes — Windows 11 verified** | Yes (types `HID_TEXT`) |
-| BLE peripheral (Claude buddy) | `claude-buddy.md` | **Yes — connects, approvals work** | Yes (sessions + approvals) |
+| BLE peripheral (Claude buddy) | `claude-buddy.md` | **Yes — desktop + CLI, allow and deny** | Yes (sessions + approvals) |
 | Speaker + AW8737A amp | `audio.md` | **No** | No |
 | Microphone | `audio.md` | **No** | No |
 | IO expander (M5IOE1) | `hardware-specs.md` | Indirectly | Via M5Unified |
