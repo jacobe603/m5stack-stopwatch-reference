@@ -1,0 +1,72 @@
+// Claude Hardware Buddy - the official Claude desktop BLE protocol.
+//
+// Implements the wire protocol documented at
+// https://github.com/anthropics/claude-desktop-buddy (REFERENCE.md), so the
+// StopWatch shows live Claude Code / Cowork session state and can answer
+// permission prompts from the device.
+//
+// Transport is the Nordic UART Service with newline-delimited UTF-8 JSON:
+//
+//   Service  6e400001-b5a3-f393-e0a9-e50e24dcca9e
+//   RX (W)   6e400002-...   desktop -> device
+//   TX (N)   6e400003-...   device  -> desktop
+//
+// TWO THINGS THE PROTOCOL REQUIRES THAT ARE EASY TO MISS:
+//
+//   1. The advertised name MUST START WITH "Claude" or the desktop's device
+//      picker filters it out. NimBLE has one global name, so HID_DEVICE_NAME
+//      in config.h has to satisfy this too - the default is "Claude StopWatch".
+//
+//   2. Notifications fragment at the MTU boundary. Both ends must accumulate
+//      bytes until a '\n' before parsing. A parser that assumes one write is
+//      one JSON object will work in testing and fail on the first long line.
+//
+// Enabling it on the desktop side (it is off by default):
+//   Help -> Troubleshooting -> Enable Developer Mode
+//   Developer -> Open Hardware Buddy... -> Connect
+
+#pragma once
+
+#include <stdint.h>
+
+namespace buddy {
+
+void begin();
+void end();
+bool isRunning();
+bool isConnected();
+
+// --- Live session state, from the heartbeat snapshot -----------------------
+// The desktop sends a snapshot whenever something changes, plus a keepalive
+// every 10 s. No snapshot for ~30 s means the link is stale.
+struct Snapshot {
+  int  total       = 0;   // all sessions
+  int  running     = 0;   // actively generating
+  int  waiting     = 0;   // blocked on a permission prompt
+  long tokens      = 0;   // output tokens since the desktop app started
+  long tokensToday = 0;   // output tokens since local midnight
+  char msg[64]     = "";  // one-line summary, sized for a small display
+};
+
+const Snapshot& snapshot();
+bool     isStale();         // no snapshot for ~30 s
+uint32_t lastSnapshotMs();
+
+// --- Permission prompts ----------------------------------------------------
+bool        hasPrompt();
+const char* promptTool();   // e.g. "Bash"
+const char* promptHint();   // e.g. "rm -rf /tmp/foo"
+
+// Answer the pending prompt. The protocol only defines "once" and "deny".
+void allowOnce();
+void deny();
+
+// One-shot, consumed by the launcher: a prompt just arrived, so switch to the
+// buddy screen from whatever app is open. A prompt you never see is a prompt
+// that blocks the session until it times out.
+bool takeNewPromptEvent();
+
+// Call from the launcher loop.
+void service();
+
+}  // namespace buddy

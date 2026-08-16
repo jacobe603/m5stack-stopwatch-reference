@@ -221,6 +221,7 @@ for the battery-runtime figures, which are still arithmetic rather than metered.
 | `audio.md` | ES8311 codec, speaker, microphone, I2S routing, `M5.Speaker` / `M5.Mic` |
 | `wireless.md` | Wi-Fi, BLE overview, SoftAP, NTP, and the UTC-in-RTC time model |
 | `ble.md` | BLE in depth: GoPro control protocol, NimBLE 2.x, and the other target devices |
+| `claude-buddy.md` | The official Claude desktop BLE protocol, and the buddy app |
 | `shot-counter.md` | The goalie shot counter: requirements, input design, data model, roadmap |
 | `lessons-learned.md` | Running log of what actually bit us, and why |
 | `references.md` | Annotated links: official docs, datasheets, community projects |
@@ -246,6 +247,7 @@ auxiliary GPIO are deliberately out of scope for now.
 | Wi-Fi | `wireless.md` | Radio confirmed; app untested | Yes |
 | BLE central (GoPro) | `ble.md` | **Yes — HERO12 verified end to end** | Yes (HiLight on every shot) |
 | BLE peripheral (HID keyboard) | `ble.md` | **Yes — Windows 11 verified** | Yes (types `HID_TEXT`) |
+| BLE peripheral (Claude buddy) | `claude-buddy.md` | **Yes — connects, approvals work** | Yes (sessions + approvals) |
 | Speaker + AW8737A amp | `audio.md` | **No** | No |
 | Microphone | `audio.md` | **No** | No |
 | IO expander (M5IOE1) | `hardware-specs.md` | Indirectly | Via M5Unified |

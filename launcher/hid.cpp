@@ -73,7 +73,7 @@ class ServerCB : public NimBLEServerCallbacks {
   void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
     g_connected = false;
     // Advertise again so the host can reconnect on its own next time.
-    if (g_running) NimBLEDevice::startAdvertising();
+    if (g_running) blecore::refreshAdvertising();
   }
 };
 
@@ -173,24 +173,16 @@ void begin() {
 
   g_server->start();
 
-  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-  adv->setAppearance(0x03C1);                    // HID keyboard - Windows shows the right icon
-  adv->addServiceUUID(g_hid->getHidService()->getUUID());
-  // The name must be added to the advertisement explicitly. NimBLE sets it in
-  // the GAP service, but that is not what a host reads while scanning, so
-  // without this Windows falls back to a generic name derived from the
-  // appearance - literally "keyboard".
-  adv->setName(blecore::name());
-  adv->enableScanResponse(true);                 // name + UUID may not fit in 31 bytes alone
-  adv->start();
-
+  // Advertising is built centrally so the HID and Claude-buddy payloads share
+  // one 31-byte budget instead of overwriting each other. See ble_core.h.
   g_running = true;
+  blecore::advertiseHid(true);
 }
 
 void end() {
   if (!g_running) return;
-  NimBLEDevice::stopAdvertising();
   g_running = false;
+  blecore::advertiseHid(false);
   g_connected = false;
   g_input = nullptr;
   g_hid = nullptr;

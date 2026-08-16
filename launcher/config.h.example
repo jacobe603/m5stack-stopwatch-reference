@@ -48,5 +48,9 @@
 // not - treat this as "saves typing", never as a secret store.
 #define HID_TEXT "your-username"
 
-// Name Windows shows in its Bluetooth device list.
-#define HID_DEVICE_NAME "M5 StopWatch"
+// The device BLE name. Windows shows this in its Bluetooth device list.
+//
+// It MUST START WITH "Claude" if you want the CLAUDE BUDDY app - the Claude
+// desktop device picker filters its scan list on that prefix. NimBLE has a
+// single global device name, so this one string serves both.
+#define HID_DEVICE_NAME "Claude StopWatch"

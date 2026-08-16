@@ -1,0 +1,294 @@
+#include "buddy.h"
+#include "ble_core.h"
+
+#include <Arduino.h>
+#include <M5Unified.h>
+#include <NimBLEDevice.h>
+#include <ArduinoJson.h>
+#include <string.h>
+#include <time.h>
+
+namespace buddy {
+
+namespace {
+
+// Nordic UART Service - the de-facto serial-over-BLE standard, and what the
+// Claude desktop apps expect.
+const NimBLEUUID SVC_NUS("6e400001-b5a3-f393-e0a9-e50e24dcca9e");
+const NimBLEUUID CHR_RX ("6e400002-b5a3-f393-e0a9-e50e24dcca9e");  // desktop -> us
+const NimBLEUUID CHR_TX ("6e400003-b5a3-f393-e0a9-e50e24dcca9e");  // us -> desktop
+
+constexpr uint32_t STALE_MS = 30000;   // protocol says treat as dead after ~30 s
+// NOTE: not LINE_MAX - that is a POSIX macro from <limits.h> and collides.
+// Turn events can reach 4 KB; we parse the small lines and drop oversized ones.
+constexpr size_t   RX_LINE_MAX = 2048;
+
+NimBLEService*        g_svc  = nullptr;
+NimBLECharacteristic* g_tx   = nullptr;
+NimBLECharacteristic* g_rx   = nullptr;
+
+bool          g_running   = false;
+volatile bool g_connected = false;
+
+Snapshot g_snap;
+uint32_t g_lastSnapshot = 0;
+
+char g_promptId[40]   = "";
+char g_promptTool[32] = "";
+char g_promptHint[96] = "";
+volatile bool g_hasPrompt   = false;
+volatile bool g_newPromptEv = false;
+
+char g_ownerName[32]  = "";
+char g_deviceLabel[32] = "";
+
+// Counters reported back in the status ack.
+uint32_t g_apprCount = 0;
+uint32_t g_denyCount = 0;
+
+// Reassembly buffer. Notifications and writes fragment at the MTU boundary, so
+// bytes are accumulated until a newline before anything is parsed.
+String g_rxLine;
+
+void sendLine(const String& s) {
+  if (!g_tx || !g_connected) return;
+  String out = s;
+  out += '\n';
+  g_tx->setValue((uint8_t*)out.c_str(), out.length());
+  g_tx->notify();
+}
+
+void sendAck(const char* cmd, bool ok, long n = 0) {
+  JsonDocument doc;
+  doc["ack"] = cmd;
+  doc["ok"]  = ok;
+  doc["n"]   = n;
+  String out;
+  serializeJson(doc, out);
+  sendLine(out);
+}
+
+void sendStatusAck() {
+  JsonDocument doc;
+  doc["ack"] = "status";
+  doc["ok"]  = true;
+  JsonObject data = doc["data"].to<JsonObject>();
+  data["name"] = g_deviceLabel[0] ? g_deviceLabel : blecore::name();
+
+  // Honest reporting: this is whether the link is actually encrypted, not
+  // whether we wish it were. See the security note in ble.md.
+  data["sec"] = false;
+
+  JsonObject bat = data["bat"].to<JsonObject>();
+  bat["pct"] = M5.Power.getBatteryLevel();
+  bat["mV"]  = M5.Power.getBatteryVoltage();
+  bat["usb"] = (M5.Power.isCharging() == m5::Power_Class::is_charging);
+
+  JsonObject sys = data["sys"].to<JsonObject>();
+  sys["up"]   = (uint32_t)(millis() / 1000);
+  sys["heap"] = (uint32_t)ESP.getFreeHeap();
+
+  JsonObject stats = data["stats"].to<JsonObject>();
+  stats["appr"] = g_apprCount;
+  stats["deny"] = g_denyCount;
+
+  String out;
+  serializeJson(doc, out);
+  sendLine(out);
+}
+
+// The desktop sends epoch seconds plus a timezone offset on connect. Free,
+// authoritative time with no Wi-Fi involved - so this doubles as a clock sync.
+void applyTimeSync(JsonArrayConst arr) {
+  if (arr.size() < 1) return;
+  const time_t epoch = (time_t)arr[0].as<long long>();
+  if (epoch < 1600000000) return;   // sanity: anything before Sept 2020 is junk
+
+  struct tm utc;
+  gmtime_r(&epoch, &utc);
+  M5.Rtc.setDateTime(&utc);         // the RTC holds UTC; see wireless.md
+
+  struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+  settimeofday(&tv, nullptr);
+}
+
+void handleLine(const String& line) {
+  if (line.length() < 2) return;
+  Serial.printf("buddy rx: %.120s\n", line.c_str());
+
+  JsonDocument doc;
+  if (deserializeJson(doc, line)) return;   // malformed or oversized: ignore
+
+  // --- One-shot on connect: time sync ---
+  if (doc["time"].is<JsonArrayConst>()) {
+    applyTimeSync(doc["time"].as<JsonArrayConst>());
+  }
+
+  // --- Commands, each of which owes an ack ---
+  if (doc["cmd"].is<const char*>()) {
+    const char* cmd = doc["cmd"];
+
+    if (!strcmp(cmd, "status")) {
+      sendStatusAck();
+      return;
+    }
+    if (!strcmp(cmd, "name")) {
+      snprintf(g_deviceLabel, sizeof(g_deviceLabel), "%s",
+               doc["name"] | "");
+      sendAck("name", true);
+      return;
+    }
+    if (!strcmp(cmd, "owner")) {
+      snprintf(g_ownerName, sizeof(g_ownerName), "%s", doc["name"] | "");
+      sendAck("owner", true);
+      return;
+    }
+    if (!strcmp(cmd, "unpair")) {
+      NimBLEDevice::deleteAllBonds();
+      sendAck("unpair", true);
+      return;
+    }
+    // Folder push is declined by simply NOT acking char_begin - the protocol
+    // says the desktop times out and reports failure, which is what we want.
+    // There is nothing on this device worth streaming GIFs into.
+    return;
+  }
+
+  // --- Turn events: one-shot, not state. Ignored for now. ---
+  if (doc["evt"].is<const char*>()) return;
+
+  // --- Heartbeat snapshot ---
+  g_snap.total       = doc["total"]        | 0;
+  g_snap.running     = doc["running"]      | 0;
+  g_snap.waiting     = doc["waiting"]      | 0;
+  g_snap.tokens      = doc["tokens"]       | 0L;
+  g_snap.tokensToday = doc["tokens_today"] | 0L;
+  snprintf(g_snap.msg, sizeof(g_snap.msg), "%s", doc["msg"] | "");
+  g_lastSnapshot = millis();
+
+  // `prompt` is present only while a permission decision is needed.
+  if (doc["prompt"].is<JsonObjectConst>()) {
+    JsonObjectConst p = doc["prompt"];
+    const char* id = p["id"] | "";
+    const bool isNew = (strcmp(id, g_promptId) != 0);
+    snprintf(g_promptId,   sizeof(g_promptId),   "%s", id);
+    snprintf(g_promptTool, sizeof(g_promptTool), "%s", p["tool"] | "");
+    snprintf(g_promptHint, sizeof(g_promptHint), "%s", p["hint"] | "");
+    g_hasPrompt = true;
+    if (isNew) g_newPromptEv = true;
+  } else {
+    // The prompt vanishing means it was answered elsewhere - on the desktop,
+    // or it timed out. Drop it rather than leaving a stale question on screen.
+    g_hasPrompt = false;
+    g_promptId[0] = '\0';
+  }
+}
+
+class RxCB : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo&) override {
+    const std::string v = c->getValue();
+    for (char ch : v) {
+      if (ch == '\n') {
+        handleLine(g_rxLine);
+        g_rxLine = "";
+      } else if (ch != '\r') {
+        if (g_rxLine.length() < RX_LINE_MAX) g_rxLine += ch;
+        else g_rxLine = "";      // oversized line: discard rather than truncate
+      }
+    }
+  }
+};
+
+class ServerCB : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer*, NimBLEConnInfo&) override {
+    g_connected = true;
+    g_rxLine = "";
+    Serial.println("buddy: host connected");
+  }
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
+    g_connected = false;
+    g_hasPrompt = false;
+    if (g_running) blecore::refreshAdvertising();
+  }
+};
+
+RxCB     g_rxCB;
+ServerCB g_serverCB;
+
+void sendDecision(const char* decision) {
+  if (!g_hasPrompt) return;
+  JsonDocument doc;
+  doc["cmd"]      = "permission";
+  doc["id"]       = g_promptId;
+  doc["decision"] = decision;
+  String out;
+  serializeJson(doc, out);
+  sendLine(out);
+  g_hasPrompt = false;
+  g_promptId[0] = '\0';
+}
+
+}  // namespace
+
+void begin() {
+  if (g_running) return;
+  blecore::acquire();
+
+  NimBLEServer* server = NimBLEDevice::createServer();   // singleton
+  server->setCallbacks(&g_serverCB, false);
+
+  g_svc = server->createService(SVC_NUS);
+  g_rx = g_svc->createCharacteristic(
+      CHR_RX, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  g_rx->setCallbacks(&g_rxCB);
+  g_tx = g_svc->createCharacteristic(CHR_TX, NIMBLE_PROPERTY::NOTIFY);
+
+  g_svc->start();
+  server->start();
+
+  Serial.printf("buddy: service up, advertising as '%s'\n", blecore::name());
+
+  g_running = true;
+  blecore::advertiseNus(true);
+}
+
+void end() {
+  if (!g_running) return;
+  g_running   = false;
+  blecore::advertiseNus(false);
+  g_connected = false;
+  g_hasPrompt = false;
+  g_tx = nullptr;
+  g_rx = nullptr;
+  g_svc = nullptr;
+  blecore::release();
+}
+
+bool isRunning()   { return g_running; }
+bool isConnected() { return g_connected; }
+
+const Snapshot& snapshot() { return g_snap; }
+uint32_t lastSnapshotMs()  { return g_lastSnapshot; }
+bool isStale() {
+  return g_lastSnapshot == 0 || (millis() - g_lastSnapshot) > STALE_MS;
+}
+
+bool        hasPrompt()  { return g_hasPrompt; }
+const char* promptTool() { return g_promptTool; }
+const char* promptHint() { return g_promptHint; }
+
+void allowOnce() { g_apprCount++; sendDecision("once"); }
+void deny()      { g_denyCount++; sendDecision("deny"); }
+
+bool takeNewPromptEvent() {
+  if (!g_newPromptEv) return false;
+  g_newPromptEv = false;
+  return true;
+}
+
+void service() {
+  // Nothing periodic is required: the desktop drives the conversation. Staleness
+  // is derived on read rather than polled.
+}
+
+}  // namespace buddy

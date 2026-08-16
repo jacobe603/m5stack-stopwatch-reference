@@ -14,7 +14,7 @@
 //
 // Navigation:
 //   Launcher   BtnB click -> next app     BtnA click -> open
-//              tap the app name           -> open
+//              touch          -> next app (never opens; that is a button)
 //   In an app  BOTH BUTTONS HELD          -> back to the launcher
 
 #include <M5Unified.h>
@@ -23,13 +23,15 @@
 #include "ui.h"
 #include "gopro.h"
 #include "hid.h"
+#include "buddy.h"
 #include "ble_core.h"
 
 #if __has_include("config.h")
   #include "config.h"
 #endif
 #ifndef HID_DEVICE_NAME
-  #define HID_DEVICE_NAME "M5 StopWatch"
+  // Must start with "Claude" for the Claude desktop picker to show it.
+  #define HID_DEVICE_NAME "Claude StopWatch"
 #endif
 
 // --- Registry --------------------------------------------------------------
@@ -41,6 +43,7 @@ const App* const APPS[] = {
   &APP_WIFI,
   &APP_GOPRO,
   &APP_HID,
+  &APP_BUDDY,
   &APP_SETTINGS,
 };
 constexpr int APP_COUNT = sizeof(APPS) / sizeof(APPS[0]);
@@ -62,6 +65,9 @@ bool navChordActive() {
 }
 
 void requestExitToLauncher() { g_exitReq = true; }
+
+const App* g_pendingApp = nullptr;
+void requestApp(const App* app) { g_pendingApp = app; }
 
 // --- Persistent system settings --------------------------------------------
 
@@ -154,12 +160,14 @@ void setup() {
 
   M5.Display.setBrightness(loadBrightness());
 
+  // Set the BLE name before anything can bring the stack up - it is baked in
+  // at init() and cannot be changed afterwards. It must start with "Claude"
+  // for the Claude desktop device picker to list it (see buddy.h).
+  blecore::setName(HID_DEVICE_NAME);
+
   // Optional: come up as a BLE keyboard immediately, so it is already
   // advertising before anyone opens an app. See hid.h for what this can and
   // cannot do at a Windows sign-in screen.
-  // Set the BLE name before anything can bring the stack up - it is baked in
-  // at init() and cannot be changed afterwards.
-  blecore::setName(HID_DEVICE_NAME);
 
   g_sys.begin("sys", true);
   const bool hidAuto = g_sys.getBool("hidauto", false);
@@ -180,6 +188,27 @@ void loop() {
   // care about BLE plumbing.
   gopro::service();
   if (gopro::takeLinkLostEvent()) ui::buzz(ui::BUZZ_ALERT);
+
+  // A Claude permission prompt blocks a session until answered, so it takes
+  // over the screen from wherever you are rather than waiting to be found.
+  buddy::service();
+  if (buddy::takeNewPromptEvent()) {
+    ui::buzz(ui::BUZZ_ALERT);
+    requestApp(&APP_BUDDY);
+  }
+
+  if (g_pendingApp) {
+    const App* want = g_pendingApp;
+    g_pendingApp = nullptr;
+    for (int i = 0; i < APP_COUNT; i++) {
+      if (APPS[i] != want) continue;
+      if (g_active == i) break;          // already there
+      if (g_active >= 0) leaveApp();
+      g_sel = i;
+      enterApp(i);
+      return;
+    }
+  }
 
   if (g_active < 0) {
     // --- Launcher ---

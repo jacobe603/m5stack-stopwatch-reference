@@ -1,0 +1,138 @@
+# Claude Hardware Buddy
+
+The StopWatch as a physical companion for **Claude Code / Cowork Desktop**: live session state on
+the round screen, and permission prompts answered with the two buttons.
+
+Implemented in `launcher/buddy.cpp` (protocol) and `launcher/app_buddy.cpp` (screen).
+
+---
+
+## Which protocol this implements, and why
+
+Two projects exist in this space:
+
+| Project | What it is | Used here? |
+|---|---|---|
+| [anthropics/claude-desktop-buddy](https://github.com/anthropics/claude-desktop-buddy) | **Official.** The Bluetooth API built into the Claude desktop apps. Reference implementation plus `REFERENCE.md`, the wire spec. | **Yes** |
+| [Panmax/m5stack-claude-code-buddy](https://github.com/Panmax/m5stack-claude-code-buddy) | Third-party. A custom GATT service plus a Python `PreToolUse` hook that shells out over BLE. | No |
+
+The official route is better on every axis: **no Python hook, no `settings.json` edit, no host-side
+process**. The desktop app itself is the peer, it auto-reconnects, and it sends far richer data —
+session counts, token totals, transcript lines — where the third-party protocol carries only a tool
+name and a detail string.
+
+The third-party project is still worth reading; its UI shape (`BtnA` switch, `BtnB` confirm) is
+sensible on a two-button device. But there is no reason to run a Python shim when the desktop app
+speaks BLE natively.
+
+## Enabling it (it is off by default)
+
+In Claude for Windows or macOS:
+
+1. **Help -> Troubleshooting -> Enable Developer Mode**
+2. **Developer -> Open Hardware Buddy...**
+3. **Connect**, and pick the device from the scan list.
+
+After the first pairing the bridge auto-reconnects in the background; the window is only needed for
+pairing, stats, or the folder drop target.
+
+> The BLE API is available **only in developer mode**. It is aimed at makers and is explicitly not a
+> supported product feature, so it can change.
+
+## Transport
+
+Nordic UART Service, newline-delimited UTF-8 JSON:
+
+| | UUID |
+|---|---|
+| Service | `6e400001-b5a3-f393-e0a9-e50e24dcca9e` |
+| RX (desktop -> device, write) | `6e400002-b5a3-f393-e0a9-e50e24dcca9e` |
+| TX (device -> desktop, notify) | `6e400003-b5a3-f393-e0a9-e50e24dcca9e` |
+
+### Two requirements that are easy to miss
+
+**1. The advertised name must start with `Claude`.** The desktop's device picker filters the scan
+list on that prefix. NimBLE has a single global device name shared with the HID keyboard, so
+`HID_DEVICE_NAME` in `config.h` has to satisfy both — the default is now `"Claude StopWatch"`.
+
+**2. Lines fragment at the MTU boundary.** Both ends must accumulate bytes until a `
+` before
+parsing. A parser that assumes one BLE write equals one JSON object works in testing and breaks on
+the first long line. `buddy.cpp` keeps a reassembly buffer and drops anything over 2 KB rather than
+truncating it into invalid JSON.
+
+## What the device does with the protocol
+
+| Message | Handling |
+|---|---|
+| Heartbeat snapshot | Parsed into `buddy::Snapshot` — total / running / waiting sessions, `msg`, token counts |
+| `prompt` object | Raises a permission prompt; **the launcher force-switches to the buddy screen** |
+| `{"time":[epoch,offset]}` | **Sets the RTC.** Free authoritative time on connect, no Wi-Fi needed |
+| `{"cmd":"status"}` | Acked with battery, uptime, free heap, and approve/deny counts |
+| `{"cmd":"name"}` / `{"cmd":"owner"}` | Stored and acked |
+| `{"cmd":"unpair"}` | Erases NimBLE bonds and acks |
+| `{"evt":"turn"}` | Ignored — one-shot content, not state worth showing on a 468 px circle |
+| Folder push (`char_begin`) | **Declined by not acking.** The desktop times out and reports failure, which is the intended way to opt out. There is nothing here worth streaming GIFs into. |
+
+The time sync is a genuinely nice side effect: plugging the device into a Claude desktop session
+sets its clock correctly, which the Wi-Fi app otherwise exists to do.
+
+## Interaction
+
+The launcher **force-switches to this screen when a prompt arrives**, from whatever app is open, and
+fires the `BUZZ_ALERT` pattern. A prompt nobody sees is a session sitting blocked until it times out,
+so this is the one case where an app is allowed to interrupt.
+
+| State | `BtnA` | `BtnB` |
+|---|---|---|
+| Prompt showing | **ALLOW ONCE** | **DENY** |
+| Idle | start / stop the service | hold: stop |
+
+Deliberately **not** the cycle-then-confirm selector the third-party project uses. One button each
+is faster and cannot be mis-selected from a stale mental model.
+
+### The two-decision limit is the protocol, not the device
+
+**Claude's desktop prompt often shows three or four options** — allow once, always allow, reject,
+reject-and-explain. **The BLE API carries only two:**
+
+```json
+{"cmd":"permission","id":"req_abc123","decision":"once"}
+{"cmd":"permission","id":"req_abc123","decision":"deny"}
+```
+
+Anthropic's own reference firmware sends exactly these two and nothing else (`src/main.cpp`). The
+snapshot also carries only `prompt.tool` and `prompt.hint`, so **the device is never told how many
+options the desktop offered, or what they were.**
+
+Consequences worth internalising:
+
+- "Always allow" and "reject with feedback" are **unreachable from any hardware buddy**, not just
+  this one. They are desktop-only.
+- A four-option prompt answered from the device collapses to approve-this-once or reject. If you
+  wanted one of the other two, use the desktop.
+- The prompt screen says "more options on desktop" so this is visible at decision time rather than
+  discovered afterwards.
+
+The permission screen wraps the `hint` across up to three lines rather than truncating it. The
+difference between `rm -rf /tmp/foo` and `rm -rf /` is at the end of the string, and truncating is
+how you approve the wrong thing.
+
+## Security — the honest position
+
+The reference recommends requiring **LE Secure Connections bonding** with DisplayOnly IO capability,
+so the desktop prompts for a 6-digit passkey the device shows. Transcript snippets and tool-call
+hints flow over this link; unencrypted, they are sniffable by anyone in radio range.
+
+**The reference implementation does enforce it** — `ble_bridge.cpp` marks the NUS characteristics
+and the TX CCCD `ESP_GATT_PERM_*_ENCRYPTED`, which forces pairing on first GATT access.
+
+**This implementation does not yet, and reports `"sec": false` accordingly.** The reason is
+architectural: NimBLE's IO capability is **global**, and this device is also a BLE HID keyboard (which
+pairs Just Works with Windows) and a GoPro central. Switching to DisplayOnly to satisfy the buddy
+would change pairing behaviour for both of the others.
+
+The device is on a desk next to the machine it is paired with, so the exposure is small — but it is
+real, and `sec: false` says so rather than claiming otherwise. Resolving it properly means
+per-service security requirements, which is a NimBLE configuration problem worth solving before
+anyone treats this as more than a maker toy.

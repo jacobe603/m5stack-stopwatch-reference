@@ -1,0 +1,193 @@
+// Claude Hardware Buddy screen.
+//
+// Two states:
+//
+//   IDLE    live session counts, the desktop's one-line summary, and today's
+//           token count. Glanceable from across a desk.
+//   PROMPT  a permission decision is blocking a session. Big, unmissable, and
+//           answerable with the two buttons.
+//
+// The launcher force-switches to this screen when a prompt arrives, from
+// whatever app is open - a prompt you never see is a session sitting blocked.
+//
+// Controls (idle):
+//   BtnA click -> start / stop the BLE service
+//   BtnB hold  -> forget bonds
+//
+// Controls (prompt):
+//   BtnA click -> ALLOW ONCE     BtnB click -> DENY
+//
+// Deliberately NOT a cycle-then-confirm selector like the upstream project.
+// With only two outcomes in the protocol ("once" and "deny"), one button each
+// is faster and cannot be mis-selected under a stale mental model.
+
+#include "apps.h"
+#include "ui.h"
+#include "buddy.h"
+
+namespace {
+
+bool     g_dirty = true;
+uint32_t g_lastDraw = 0;
+bool     g_wasPrompt = false;
+
+void drawPrompt() {
+  M5.Display.startWrite();
+  ui::clear();
+
+  // Amber rim: this screen means something is blocked and waiting on you.
+  M5.Display.fillArc(ui::CX, ui::CY, ui::FLASH_R0, ui::FLASH_R1, 0, 360,
+                     ui::COL_WARN);
+
+  ui::text("PERMISSION", 96, ui::COL_WARN, &fonts::Font2, 1);
+  ui::text(buddy::promptTool(), 140, ui::COL_TEXT, &fonts::Font4, 1);
+
+  // The hint is the actual command. Wrap it across up to three short lines
+  // rather than truncating - "rm -rf /tmp" and "rm -rf /" differ at the end.
+  const char* hint = buddy::promptHint();
+  char line[3][26] = {{0}, {0}, {0}};
+  const size_t per = 25;
+  for (int i = 0; i < 3; i++) {
+    const size_t off = i * per;
+    if (off >= strlen(hint)) break;
+    strncpy(line[i], hint + off, per);
+    line[i][per] = '\0';
+  }
+  int y = 190;
+  for (int i = 0; i < 3 && line[i][0]; i++, y += 22) {
+    ui::text(line[i], y, ui::COL_DIM, &fonts::Font2, 1);
+  }
+
+  ui::text("A  ALLOW ONCE", 296, ui::COL_SAVE, &fonts::Font4, 1);
+  ui::text("B  DENY", 336, ui::COL_GOAL, &fonts::Font4, 1);
+
+  // The desktop prompt often offers more than two options ("always allow",
+  // "reject and tell Claude why"). The BLE API carries only "once" and "deny",
+  // so say so here rather than let it look like the device lost the others.
+  ui::text("more options on desktop", 376, 0x39C7, &fonts::Font2, 1);
+
+  M5.Display.endWrite();
+}
+
+void drawIdle() {
+  M5.Display.startWrite();
+  ui::clear();
+
+  ui::text("CLAUDE BUDDY", 74, ui::COL_DIM, &fonts::Font2, 1);
+
+  const bool conn  = buddy::isConnected();
+  const bool stale = buddy::isStale();
+  const char* state = !buddy::isRunning() ? "OFF"
+                    : !conn               ? "ADVERTISING"
+                    : stale               ? "NO DATA"
+                                          : "CONNECTED";
+  uint16_t col = !buddy::isRunning() ? ui::COL_DIM
+               : (conn && !stale)    ? ui::COL_SAVE
+                                     : ui::COL_WARN;
+  ui::text(state, 116, col, &fonts::Font4, 1);
+
+  const buddy::Snapshot& s = buddy::snapshot();
+
+  if (conn && !stale) {
+    // Sessions: the number worth seeing from across the desk.
+    char big[16];
+    snprintf(big, sizeof(big), "%d", s.total);
+    ui::bigNumber(big, 196, ui::COL_TEXT, 2);
+    ui::text("SESSIONS", 244, ui::COL_DIM, &fonts::Font2, 1);
+
+    char counts[40];
+    snprintf(counts, sizeof(counts), "%d running   %d waiting",
+             s.running, s.waiting);
+    ui::text(counts, 274, s.waiting > 0 ? ui::COL_WARN : ui::COL_DIM,
+             &fonts::Font2, 1);
+
+    if (s.msg[0]) ui::text(s.msg, 306, ui::COL_ACCENT, &fonts::Font2, 1);
+
+    if (s.tokensToday > 0) {
+      char tok[40];
+      if (s.tokensToday >= 1000) {
+        snprintf(tok, sizeof(tok), "%ldk tokens today", s.tokensToday / 1000);
+      } else {
+        snprintf(tok, sizeof(tok), "%ld tokens today", s.tokensToday);
+      }
+      ui::text(tok, 338, ui::COL_DIM, &fonts::Font2, 1);
+    }
+  } else {
+    ui::text("Claude desktop:", 214, 0x39C7, &fonts::Font2, 1);
+    ui::text("Developer menu >", 238, 0x39C7, &fonts::Font2, 1);
+    ui::text("Open Hardware Buddy", 260, 0x39C7, &fonts::Font2, 1);
+    ui::text("(needs Developer Mode)", 288, 0x39C7, &fonts::Font2, 1);
+  }
+
+  ui::text(buddy::isRunning() ? "A STOP" : "A START", 378, 0x39C7,
+           &fonts::Font2, 1);
+
+  ui::batteryArc();
+  ui::flashRedraw();
+  M5.Display.endWrite();
+}
+
+void onEnter() {
+  if (!buddy::isRunning()) buddy::begin();
+  g_dirty = true;
+  g_lastDraw = 0;
+  g_wasPrompt = buddy::hasPrompt();
+}
+
+void onLoop() {
+  const bool prompt = buddy::hasPrompt();
+  if (prompt != g_wasPrompt) {
+    g_wasPrompt = prompt;
+    g_dirty = true;
+  }
+
+  if (prompt) {
+    if (M5.BtnA.wasClicked()) {
+      buddy::allowOnce();
+      ui::buzz(ui::BUZZ_TICK);
+      ui::flash(ui::COL_SAVE);
+      g_dirty = true;
+    }
+    if (M5.BtnB.wasClicked()) {
+      buddy::deny();
+      ui::buzz(ui::BUZZ_DOUBLE);
+      ui::flash(ui::COL_GOAL);
+      g_dirty = true;
+    }
+  } else {
+    if (M5.BtnA.wasClicked()) {
+      if (buddy::isRunning()) buddy::end(); else buddy::begin();
+      ui::buzz(ui::BUZZ_TICK);
+      g_dirty = true;
+    }
+    if (!navChordActive() && M5.BtnB.wasHold()) {
+      buddy::end();
+      ui::buzz(ui::BUZZ_LONG);
+      g_dirty = true;
+    }
+  }
+
+  // 2 Hz idle: the desktop only sends a keepalive every 10 s, so there is
+  // nothing to gain from redrawing faster.
+  if (g_dirty || millis() - g_lastDraw >= 500) {
+    if (prompt) drawPrompt(); else drawIdle();
+    g_dirty = false;
+    g_lastDraw = millis();
+  }
+}
+
+void onExit() {
+  // Deliberately keeps running. The whole point is to be reachable while you
+  // are using another app - the launcher switches back here on a new prompt.
+}
+
+}  // namespace
+
+const App APP_BUDDY = {
+  "CLAUDE BUDDY",
+  "sessions / approvals",
+  ui::COL_ACCENT,
+  onEnter,
+  onLoop,
+  onExit,
+};
