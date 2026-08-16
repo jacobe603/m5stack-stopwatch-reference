@@ -14,6 +14,9 @@ audio, battery and the vibration motor all work through one API.
 | m5stack:esp32 core | **3.3.8** (latest) at `C:\Users\jacob\AppData\Local\Arduino15\packages\m5stack\hardware\esp32\3.3.8` |
 | M5Stack board manager URL | already in `C:\Users\jacob\AppData\Local\Arduino15\arduino-cli.yaml` |
 | M5Unified / M5GFX | **0.2.19 / 0.2.26 installed** (both latest) |
+| NimBLE-Arduino | **2.5.1** — BLE for the GoPro central, HID keyboard and Claude buddy |
+| ArduinoJson | **7.4.3** — parses the Claude desktop protocol |
+| pyserial / bleak | for `tools/capture.py` and `tools/claude_cli_bridge.py` |
 | Sketchbook | `C:\Users\jacob\OneDrive\Documents\Arduino` (note: **OneDrive**, not plain `Documents`) |
 | PlatformIO | not installed |
 | ESP-IDF | not installed |
@@ -28,7 +31,12 @@ $env:PATH = "C:\Program Files\Arduino CLI;$env:PATH"
 
 or add it permanently via System Properties -> Environment Variables.
 
-`validate/` **compiles clean** against this toolchain: 556451 bytes (17% of 3145728).
+Both sketches compile clean against this toolchain:
+
+| Sketch | Size | Of 3 MB app partition |
+|---|---|---|
+| `validate/` | 556,447 bytes | 17% |
+| `launcher/` | 1,385,907 bytes | 44% (Wi-Fi + BLE + JSON linked in) |
 
 ---
 
@@ -45,7 +53,11 @@ arduino-cli config add board_manager.additional_urls \
 arduino-cli core update-index
 arduino-cli core install m5stack:esp32      # already at 3.3.8 here
 arduino-cli lib install M5Unified           # pulls M5GFX automatically
+arduino-cli lib install NimBLE-Arduino      # GoPro, HID keyboard, Claude buddy
+arduino-cli lib install ArduinoJson         # Claude desktop protocol
 ```
+
+`validate/` needs only M5Unified. `launcher/` needs all three.
 
 `M5Unified` bundles `M5PM1_Class` and `M5IOE1_Class` (`src/utility/power/M5PM1_Class.hpp`,
 `src/utility/M5IOE1_Class.hpp`). **You do not need the standalone `M5PM1` / `M5IOE1` Arduino

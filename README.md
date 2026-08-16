@@ -1,10 +1,29 @@
-# M5Stack StopWatch — Reference & Goalie Shot Counter
+# M5Stack StopWatch — Reference & Applications
 
-Development reference for the **M5Stack StopWatch (SKU C152)** — an ESP32-S3R8 with a 1.75" round
-466x466 AMOLED (CO5300 over QSPI), two programmable buttons, touch, IMU, RTC, audio in/out, a
-vibration motor and a 450 mAh battery.
+Hardware-verified development reference and a working multi-app firmware for the **M5Stack
+StopWatch (SKU C152)** — an ESP32-S3R8 with a 1.75" round 466x466 AMOLED (CO5300 over QSPI), two
+programmable buttons, touch, IMU, RTC, audio in/out, a vibration motor and a 450 mAh battery.
 
-The application goal is a **hockey goalie shot counter**. See [`shot-counter.md`](shot-counter.md).
+Every fact here was checked against a real device. That mattered — the official documentation is
+wrong or misleading on several points, listed further down.
+
+The application this exists for is a **hockey goalie shot counter**
+([`shot-counter.md`](shot-counter.md)); the launcher grew around it.
+
+## Apps
+
+`launcher/` is one sketch containing an app shell and seven apps. `BtnB` (right) cycles, `BtnA`
+(left) opens, **both buttons held** returns to the launcher from anywhere.
+
+| App | What it does | Verified |
+|---|---|---|
+| **Shot counter** | Two goalies selected by screen orientation; save/goal on the buttons, hold to remove; every shot fires a GoPro HiLight | on device, not yet at a rink |
+| **Stopwatch** | Start/stop, lap, reset | yes |
+| **Wi-Fi time** | Syncs the RTC from NIST, then shuts the radio down | built, untested |
+| **GoPro** | Pair, record start/stop, HiLight tagging | **yes, HERO12 Black** |
+| **BLE keyboard** | Types a string from `config.h` into any BLE HID host | **yes, Windows 11** |
+| **Claude buddy** | Live Claude session state; answer permission prompts from the device | **yes, desktop and CLI** |
+| **Settings** | Brightness, device info, BLE-keyboard auto-start | yes |
 
 ---
 
@@ -130,17 +149,29 @@ Lay out radially from **(234, 234)**.
 
 ## The shot counter, in one paragraph
 
-Operated by a coach or parent on the bench, recording **saves and goals** for **two goalies** with
-shots and save percentage derived. The operator is watching the game, not the device, so the **two
-physical buttons plus the vibration motor do the counting**: left logs a save, right logs a goal,
-holding either takes one back, and each event confirms with a distinct haptic pattern so it works
-without a glance. **Flipping the device face-down switches to the opposing goalie** — an
-intentionally eyes-free mode where a mirror-image buzz tells you which counter is live. Every shot
-also fires a **GoPro HiLight**, so the video is navigable shot by shot. Touch is bare-handed and available, but it stays off the critical path — setup, correcting
-a mistake between whistles, end-of-session review, export. The round screen shows one huge shot
-count readable at arm's length, with saves, goals and save percentage secondary. Counters go to NVS
-on every single press, because the user can power the device off at any moment and the firmware
-will never know. Full design, data model and roadmap in [`shot-counter.md`](shot-counter.md).
+Operated by a coach or parent on the bench, recording **saves and goals for two goalies**. The
+operator is watching the game, not the device, so the **two physical buttons plus the vibration
+motor do the counting**: left logs a save, right logs a goal, holding either takes one back, and
+each event confirms with a distinct haptic pattern so it works without a glance. **Flipping the
+device face-down switches to the opposing goalie** — a deliberately eyes-free mode where a
+mirror-image buzz tells you which counter is live. Every shot also fires a **GoPro HiLight**, so the
+video becomes navigable shot by shot. Counters reach NVS on every single press, because the power
+button is PMIC-wired and the firmware gets no shutdown warning. Full design in
+[`shot-counter.md`](shot-counter.md).
+
+## Known gaps
+
+Stated plainly rather than left for someone to discover:
+
+- **The shot counter has never been used at a rink.** Everything else follows from an assumption
+  about how it will be operated under game pressure.
+- **Battery runtime is arithmetic, never measured.** The figures in
+  [`power-management.md`](power-management.md) are estimates, and less trustworthy now that BLE can
+  run continuously for the Claude buddy.
+- **The Claude buddy link is unencrypted** and reports `"sec": false` honestly. Transcript snippets
+  and tool-call hints cross it in the clear. Fixing it needs per-service security, because NimBLE's
+  IO capability is global and changing it would alter pairing for the keyboard and the GoPro.
+- **Speaker and microphone are documented but never run.** See [`audio.md`](audio.md).
 
 ## License
 

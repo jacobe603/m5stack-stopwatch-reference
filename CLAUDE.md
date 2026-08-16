@@ -224,7 +224,8 @@ for the battery-runtime figures, which are still arithmetic rather than metered.
 | `claude-buddy.md` | The official Claude desktop BLE protocol, and the buddy app |
 | `shot-counter.md` | The goalie shot counter: requirements, input design, data model, roadmap |
 | `lessons-learned.md` | Running log of what actually bit us, and why |
-| `references.md` | Annotated links: official docs, datasheets, community projects |
+| `references.md` | Annotated links: official docs, datasheets, protocols, community projects |
+| `README.md` | Public-facing overview: apps, verified status, known gaps |
 | `launcher/` | **The application.** App shell + shot counter, stopwatch, Wi-Fi time, settings |
 | `validate/` | Hardware validation sketch — run this first on a new device |
 | `tools/capture.py` | Bounded serial capture that does not trip download mode |

@@ -182,7 +182,7 @@ void draw() {
   if (g_stage == CONNECTING || g_stage == SYNCING) {
     ui::text("working...", 356, ui::COL_WARN, &fonts::Font2, 1);
   } else {
-    ui::text("A SYNC    B RADIO OFF", 356, 0x39C7, &fonts::Font2, 1);
+    ui::text("LEFT SYNC   RIGHT RADIO OFF", 356, 0x39C7, &fonts::Font2, 1);
   }
 
   ui::batteryArc();

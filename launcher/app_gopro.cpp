@@ -75,9 +75,9 @@ void draw() {
   }
 
   if (st == gopro::READY) {
-    ui::text("A HILIGHT   B REC", 372, 0x39C7, &fonts::Font2, 1);
+    ui::text("LEFT HILIGHT  RIGHT REC", 372, 0x39C7, &fonts::Font2, 1);
   } else {
-    ui::text("A CONNECT   B FORGET", 372, 0x39C7, &fonts::Font2, 1);
+    ui::text("LEFT CONNECT  RIGHT FORGET", 372, 0x39C7, &fonts::Font2, 1);
   }
 
   ui::batteryArc();

@@ -48,6 +48,19 @@ Annotated. Checked **2026-08-15**.
 | AW8737A (speaker amp) | Awinic. |
 | M5PM1 / M5IOE1 | M5Stack in-house. Documented only via <https://docs.m5stack.com> "StopWatch M5PM1 & M5IOE1 Power Management" and the libraries above. |
 
+## Protocols and libraries used by `launcher/`
+
+| Link | What it is | Worth reading? |
+|---|---|---|
+| <https://github.com/anthropics/claude-desktop-buddy> | **Official.** The Bluetooth API built into the Claude desktop apps. `REFERENCE.md` is the wire spec this project implements. | **Yes** — `REFERENCE.md` is the whole protocol in one page. |
+| <https://github.com/openalchemy/claude-desktop-buddy-s3> | A fork porting the above to M5StickC Plus S3. | Only for its compat shim. Protocol untouched, 3 commits ahead — nothing new if you already use M5Unified. |
+| <https://github.com/Panmax/m5stack-claude-code-buddy> | Third-party: custom GATT + a Python `PreToolUse` hook. | Superseded by the official API. Its per-hook BLE scan (2-5 s **per tool call**) is the design mistake to avoid. Its hook output format is also outdated. |
+| <https://gopro.github.io/OpenGoPro/> | Open GoPro. The BLE spec pages 404 in places; the **SDK sources** are the reliable reference. | The Python and Kotlin SDKs under `demos/` carry the authoritative UUIDs and command IDs. |
+| <https://github.com/gopro/OpenGoPro/discussions/894> | An ESP32-S3 user whose GoPro commands silently did nothing. | **Yes.** Reading this before writing code saved an evening — the camera needs an encrypted link. |
+| <https://code.claude.com/docs/en/hooks> | Claude Code hook reference | The current `hookSpecificOutput.permissionDecision` schema. Third-party examples use an older flat format that is ignored. |
+| <https://github.com/h2zero/NimBLE-Arduino> | The BLE stack used here (2.5.1) | **2.x is not API-compatible with 1.x**, and most tutorials are 1.x. Check the installed headers. |
+| <https://github.com/hbldh/bleak> | Python BLE, used by `tools/claude_cli_bridge.py` | Works on Windows despite the upstream buddy README mentioning only macOS/Linux. |
+
 ## Local files
 
 | File | Note |
