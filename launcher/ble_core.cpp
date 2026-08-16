@@ -10,6 +10,12 @@ namespace {
 constexpr int MAX_GATT = 4;
 GattBuilder g_gatt[MAX_GATT] = {nullptr};
 int  g_gattCount = 0;
+
+constexpr int MAX_CONN_CB = 4;
+ConnHandler g_conn[MAX_CONN_CB] = {nullptr};
+int  g_connCount = 0;
+int  g_links = 0;             // centrals currently attached
+
 int  g_refs = 0;
 char g_name[32] = "Claude StopWatch";
 bool g_advHid = false;
@@ -17,6 +23,31 @@ bool g_advNus = false;
 
 const NimBLEUUID UUID_HID((uint16_t)0x1812);
 const NimBLEUUID UUID_NUS("6e400001-b5a3-f393-e0a9-e50e24dcca9e");
+
+void fanout(bool connected) {
+  for (int i = 0; i < g_connCount; i++) g_conn[i](connected);
+}
+
+// The single owner of the server callbacks - see the note in ble_core.h.
+class ServerCB : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer*, NimBLEConnInfo&) override {
+    g_links++;
+    Serial.printf("BLE: central connected (%d link(s))\n", g_links);
+    fanout(true);
+  }
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
+    if (g_links > 0) g_links--;
+    Serial.printf("BLE: central disconnected, reason=%d (%d link(s))\n",
+                  reason, g_links);
+    fanout(g_links > 0);
+    // Advertising stops on connect and has to be restarted, or the device
+    // becomes invisible after its first host ever disconnects. Done once here
+    // rather than in each peripheral, which is the same de-duplication as the
+    // callbacks themselves.
+    if (g_links == 0) refreshAdvertising();
+  }
+};
+ServerCB g_serverCB;
 }  // namespace
 
 void setName(const char* name) {
@@ -28,6 +59,14 @@ void registerGatt(GattBuilder fn) {
   for (int i = 0; i < g_gattCount; i++) if (g_gatt[i] == fn) return;  // idempotent
   g_gatt[g_gattCount++] = fn;
 }
+
+void registerConn(ConnHandler fn) {
+  if (!fn || g_connCount >= MAX_CONN_CB) return;
+  for (int i = 0; i < g_connCount; i++) if (g_conn[i] == fn) return;  // idempotent
+  g_conn[g_connCount++] = fn;
+}
+
+int connCount() { return g_links; }
 
 void acquire() {
   if (g_refs++ > 0) return;
@@ -48,6 +87,10 @@ void acquire() {
   // peripheral's services exist from this moment regardless of which app the
   // user opens - advertising, not registration, is what controls visibility.
   NimBLEServer* server = NimBLEDevice::createServer();
+  // Set BEFORE the builders run, so a builder that calls setCallbacks() itself
+  // is an obvious break rather than a silent one.
+  server->setCallbacks(&g_serverCB, false);
+  g_links = 0;
   for (int i = 0; i < g_gattCount; i++) g_gatt[i]((void*)server);
   server->start();
   Serial.printf("BLE: stack up, %d service builder(s) registered\n", g_gattCount);
@@ -57,6 +100,7 @@ void release() {
   if (g_refs == 0) return;
   if (--g_refs > 0) return;
   g_advHid = g_advNus = false;
+  g_links = 0;
   NimBLEDevice::deinit(true);
 }
 

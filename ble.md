@@ -234,6 +234,41 @@ cheaper.
 
 ---
 
+## Coexistence of the three BLE users — read this before adding a fourth
+
+One NimBLE stack serves a central (GoPro) and two peripherals (HID keyboard, Claude buddy).
+`launcher/ble_core.*` owns everything global about it, because **every one of these is a singleton
+that silently breaks when two owners assume it is theirs.** Three have already bitten:
+
+| Global | Symptom when shared carelessly | Rule |
+|---|---|---|
+| `NimBLEDevice::init()` / `deinit()` | Closing one app tears the stack out from under another's live link | Reference counted: up on first `acquire()`, down on last `release()` |
+| The GATT database | Peer connects, discovery succeeds, characteristic simply absent — intermittently, depending on which app opened first | Every service registers a **builder** at boot; `acquire()` runs them all and starts the server **once** |
+| **The server callbacks** | The host connects and one peripheral never notices — it reports "not connected" forever while the link is plainly up | `blecore` owns the single `NimBLEServerCallbacks`; everyone else registers a `ConnHandler` and gets fanned out to |
+
+The third one is the newest and was the nastiest to spot. `NimBLEServer` holds exactly **one**
+callbacks pointer and `setCallbacks()` **replaces** it rather than chaining. Both `hid.cpp` and
+`buddy.cpp` called it on the same server; `setup()` registers HID first, so buddy's builder ran
+second and took the slot. The result was a keyboard that could be seen, connected to and bonded by
+Windows while `hid::isConnected()` stayed false and `typeText()` bailed at its first check.
+
+What made it hard: **everything externally observable was healthy.** Advertising, the GATT database,
+pairing, and the Windows-side connection all worked. Only the device's own knowledge of the
+connection was lost, and it had been latent since the buddy was added — the keyboard was verified on
+Windows in the commit *before* it.
+
+`blecore` now installs its callbacks **before** running the builders, so any future peripheral that
+calls `setCallbacks()` itself breaks loudly rather than silently. Re-advertising after a disconnect
+also moved there: both peripherals were doing it, each guarded on its own `g_running`, so a
+disconnect while the *other* app was open left the device advertising nothing.
+
+Generalisable, and worth stating once: **a global you can only set, not add to, needs exactly one
+owner and a registry for everyone else.** The GATT builders and the connection handlers are the same
+pattern applied twice, and a fourth BLE user should reach for it a third time rather than calling a
+NimBLE setter directly.
+
+---
+
 ## Coexistence with Wi-Fi
 
 Both share the single 2.4 GHz radio and time-slice it. It works, but throughput and power suffer on

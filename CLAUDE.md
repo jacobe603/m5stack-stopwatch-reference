@@ -106,6 +106,10 @@ Three ordering rules, each of which fails intermittently and remotely when viola
 - Every GATT service must be registered **before the server starts** — `setup()` calls
   `hid::registerGatt()` and `buddy::registerGatt()` at boot. A service added later may never
   register, and the peer just reports the characteristic missing.
+- **Never call `server->setCallbacks()` from a peripheral.** It *replaces* rather than chains, so
+  the second caller silently disables the first — this is how adding the Claude buddy killed the
+  HID keyboard while leaving advertising, pairing and the host-side connection all working.
+  `blecore` owns the one callbacks object; register a `ConnHandler` via `blecore::registerConn()`.
 - `blecore::setName()` must run before the first `acquire()`; the name is baked in at `init()`.
 - Advertising is built centrally, because an advertisement is **31 bytes** and a 128-bit UUID plus
   a long name silently overflows it. Service UUIDs go in the advertisement, the name in the scan

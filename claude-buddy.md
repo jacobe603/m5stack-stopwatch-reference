@@ -66,16 +66,30 @@ truncating it into invalid JSON.
 | Message | Handling |
 |---|---|
 | Heartbeat snapshot | Parsed into `buddy::Snapshot` — total / running / waiting sessions, `msg`, token counts |
+| `entries` array | **The transcript feed** — recent lines, newest first. Shown on its own page |
 | `prompt` object | Raises a permission prompt; **the launcher force-switches to the buddy screen** |
 | `{"time":[epoch,offset]}` | **Sets the RTC.** Free authoritative time on connect, no Wi-Fi needed |
 | `{"cmd":"status"}` | Acked with battery, uptime, free heap, and approve/deny counts |
 | `{"cmd":"name"}` / `{"cmd":"owner"}` | Stored and acked |
 | `{"cmd":"unpair"}` | Erases NimBLE bonds and acks |
 | `{"evt":"turn"}` | Ignored — one-shot content, not state worth showing on a 468 px circle |
-| Folder push (`char_begin`) | **Declined by not acking.** The desktop times out and reports failure, which is the intended way to opt out. There is nothing here worth streaming GIFs into. |
+| Folder push (`char_begin`) | **Declined by not acking.** The desktop times out and reports failure, which is the intended way to opt out. |
 
 The time sync is a genuinely nice side effect: plugging the device into a Claude desktop session
 sets its clock correctly, which the Wi-Fi app otherwise exists to do.
+
+### What the protocol offers that this does not use
+
+Checked against `REFERENCE.md` on 2026-08-16, so it is a deliberate list rather than an oversight:
+
+| Feature | Why not |
+|---|---|
+| `{"evt":"turn"}` — `role` plus the turn's `content[]` | One-shot prose, dropped by the desktop above 4 KB. With `entries` now on screen there is a "what just happened" page available if it turns out to be wanted; the feed covers most of the value for a fraction of the screen. |
+| Folder push — `char_begin` / `file` / `chunk` / `file_end` / `char_end`, max 1.8 MB | Its purpose is pushing character/sprite art to a desktop-pet display, which this device is not. **The original objection — nowhere to put it — is now void**, since the log work added a 9.9 MB FFat partition. If it is ever implemented, the spec requires rejecting `..` and absolute paths in `file.path`. |
+| `stats.vel` / `nap` / `lvl` in the status ack | Pet-state metrics from the reference firmware. Nothing here maps to them, and inventing values would be worse than omitting them. |
+| `bat.mA` | `getBatteryCurrent()` has no M5PM1 case in M5Unified 0.2.19 and returns 0. The protocol reads negative mA as charging, so a hard 0 claims "not charging" rather than "unknown". The spec allows omitting fields you do not have. |
+| `{"ack":"<cmd>","ok":false,"error":"..."}` | Every ack sent is `ok:true`. Nothing currently fails in a way the desktop could act on, but a command that is silently not honoured should say so. |
+| `"sec": true` | Not implemented — see the security section below. Reported honestly as `false`. |
 
 ## Interaction
 
@@ -88,10 +102,23 @@ so this is the one case where an app is allowed to interrupt.
 | Prompt showing | **ALLOW ONCE** | **DENY** |
 | Idle | start / stop the service | next page (hold: stop) |
 
-Two idle pages, cycled with `BtnB`:
+Three idle pages, cycled with `BtnB`:
 
 - **STATUS** — connection state, session counts, the desktop's `msg` summary.
 - **ACTIVITY** — token counters, large.
+- **ACTIVITY FEED** — the snapshot's `entries`: recent transcript lines, newest first. The only
+  page that says what Claude is *doing* rather than how much of it there has been.
+
+The feed is **left-aligned**, unlike every other screen here. Its lines start with a timestamp, and
+left alignment puts those in a column you can scan; six ragged centred log lines would be harder to
+read, not prettier. That alignment is also what sets the 43-character limit — Font2 from `x = 78`
+runs out of circle at about there. Truncating a feed line is cheap, unlike a permission hint, where
+the dangerous part is at the end.
+
+Age is shown by **fading**, newest in cyan down to near-black, so the current line is findable
+without reading any of them. The feed is replaced only when `entries` is actually present in a
+snapshot: a keepalive that omits the key leaves the last known lines up rather than blanking the
+page every 10 s.
 
 ### There are no usage limits in this protocol
 
@@ -247,6 +274,27 @@ minutes, `running` those seen in the last thirty seconds, `waiting` is 1 while a
 ACTIVITY page shows `---` rather than a number synthesised from tool-call counts. A fabricated
 figure on a screen labelled "output tokens" would be worse than an empty one.
 
+**The feed, by contrast, the CLI *can* fill honestly** — the daemon sees every gated tool call, so
+it sends `entries` too:
+
+```
+10:46 Edit: file4.ts
+10:46 ? Read: src/main.cpp        unanswered - timed out, or device absent
+10:44 x Bash: rm -rf /tmp/foo     denied on the device
+10:43 Bash: git push              approved
+```
+
+Markers flag **only the exceptions**, so an approved call reads exactly like a desktop feed line. If
+every line carried a symbol none of them would get read. `FEED_MAX` and `FEED_CHARS` in the daemon
+mirror the constants in `buddy.h`; the device truncates anyway, but pre-trimming keeps the BLE
+payload short — a full six-line snapshot is 232 bytes, well inside the device's 2 KB line limit and
+chunked to the MTU on the way out.
+
+The outcome is pushed **before** the snapshot that clears the prompt, so the feed updates in the
+same message rather than waiting up to 5 s for the next heartbeat. Calls seen while the device is
+disconnected are still recorded: the feed is a history of what Claude has been doing, and it should
+not have a hole in it covering the time the device was out of range.
+
 ### Two bugs found by actually using it
 
 **1. `Characteristic 6e400003-... was not found!`, intermittently.** The host connected, discovery
@@ -264,6 +312,13 @@ starts the server **once**. Advertising, not registration, is what controls visi
 Generalisable: **anything a GATT server exposes must exist before the server starts.** A lazily
 added service produces a failure that is remote-side, intermittent, and ordering-dependent - about
 the worst combination to debug from the device end, because the device itself looks fine.
+
+**1b. Adding this app silently killed the BLE keyboard.** `NimBLEServer` holds one callbacks
+pointer and `setCallbacks()` replaces it; `hid.cpp` and `buddy.cpp` both called it, and buddy's
+builder runs second. Windows could see, connect to and bond with the keyboard while
+`hid::isConnected()` stayed false forever. `blecore` now owns the server callbacks and fans out to
+registered handlers — the same registry pattern as the GATT builders above. Full write-up in
+`ble.md`.
 
 **2. The buttons were labelled A and B.** The screen said `A ALLOW ONCE` / `B DENY`, but the device
 has no A or B written on it - it has a left button and a right button. The first live test approved

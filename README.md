@@ -24,7 +24,7 @@ direction, or land on a segment to jump to it. Touch never opens an app; that st
 | **Wi-Fi time** | Syncs the RTC from NIST, then shuts the radio down | built, untested |
 | **GoPro** | Pair, record start/stop, HiLight tagging | **yes, HERO12 Black** |
 | **BLE keyboard** | Types a string from `config.h` into any BLE HID host | **yes, Windows 11** |
-| **Claude buddy** | Live Claude session state; answer permission prompts from the device | **yes, desktop and CLI** |
+| **Claude buddy** | Live Claude session state, a transcript activity feed, and permission prompts answered from the device | **yes, desktop and CLI** |
 | **Session logs** | Serves the session CSVs over Wi-Fi so they can be synced against video | **yes, downloaded and checked** |
 | **Settings** | Brightness, device info, BLE-keyboard auto-start | yes |
 

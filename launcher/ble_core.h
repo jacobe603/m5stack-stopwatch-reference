@@ -60,6 +60,23 @@ class NimBLEServerFwd;
 typedef void (*GattBuilder)(void* server);   // void* to keep NimBLE out of this header
 void registerGatt(GattBuilder fn);
 
+// --- Connection callbacks ---------------------------------------------------
+// NimBLEServer holds exactly ONE callbacks pointer, and setCallbacks() REPLACES
+// it rather than chaining. Two peripherals each calling it means the second one
+// to build silently disables the first: the host connects, that peripheral's
+// onConnect never fires, and it reports "not connected" forever while the link
+// is plainly up. The keyboard died exactly this way when the Claude buddy was
+// added, because buddy's builder runs second.
+//
+// So the server callbacks have ONE owner - this file - and everyone else
+// registers a handler here. `connected` is whether ANY central is attached,
+// which is what both peripherals actually mean: they share the one link.
+typedef void (*ConnHandler)(bool connected);
+void registerConn(ConnHandler fn);
+
+// How many centrals are currently attached.
+int connCount();
+
 // The name Windows shows in its Bluetooth device list, and the name the GoPro
 // sees. Must be set before the first acquire() to take effect.
 void setName(const char* name);

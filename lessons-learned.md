@@ -479,3 +479,57 @@ port to come back and carries on until its time budget expires.
 
 The old "no data received" message assumed one cause (ROM download mode) when there are two, and
 the second is far more common: **the sketch is running fine and simply has nothing to say.**
+
+---
+
+## 2026-08-16 (later) — a setter that replaces, and a feature we argued for but never used
+
+### The third singleton: `setCallbacks()` replaces, it does not chain
+
+The BLE keyboard stopped working, with a symptom that pointed everywhere except the cause: Windows
+saw the device, connected, and bonded, while the device's own keyboard app said "not connected" and
+typed nothing.
+
+`NimBLEServer` holds exactly **one** callbacks pointer. `hid.cpp` and `buddy.cpp` both called
+`setCallbacks()` on the same server, and `setup()` registers HID first, so buddy's builder ran
+second and took the slot. Only `buddy::onConnect` ever fired; `hid::g_connected` stayed false, and
+`typeText()` returns at its first check.
+
+What made it expensive to find is that **everything externally observable was healthy** —
+advertising, the GATT database, pairing, and the host-side connection all worked. Only the device's
+private knowledge of the link was lost. It had also been latent since the buddy was added: the
+keyboard was verified on Windows in the commit *before* the one that broke it, so "it used to work"
+pointed at the wrong change.
+
+This is the **third** time a NimBLE global has been quietly claimed by two owners in this project:
+
+1. `init()`/`deinit()` — one app tearing the stack out from under another's live link
+2. the GATT database — services added after `start()` never register
+3. the server callbacks — the second owner silently disables the first
+
+All three have the same shape and the same fix, which is now worth stating as a rule rather than
+rediscovering a fourth time:
+
+> **A global you can only *set*, never *add to*, needs exactly one owner and a registry for
+> everyone else.**
+
+`blecore` now installs its callbacks **before** running the GATT builders, so a future peripheral
+that calls `setCallbacks()` itself breaks loudly instead of silently. Re-advertising after a
+disconnect moved there too — both peripherals were doing it, each guarded on its own `g_running`,
+so a disconnect while the *other* app was open left the device advertising nothing.
+
+### We chose the protocol for a feature we then never read
+
+`claude-buddy.md` argued for the official Anthropic protocol over the third-party one partly because
+it "sends far richer data — session counts, token totals, **transcript lines**". The transcript
+lines are the `entries` array in every heartbeat. `handleLine()` never parsed it, `Snapshot` had no
+field for it, and the doc's own message table did not list it. The feature was in the sales pitch
+and not in the build.
+
+Nobody noticed because the two counters that *were* implemented looked like a finished screen.
+**A partial implementation of a rich source looks exactly like a complete implementation of a poor
+one**, from the outside and from the code.
+
+Worth doing periodically: re-read the spec you integrated against and diff it, field by field,
+against what you actually parse. Doing that here also produced an explicit list of what is skipped
+and why, which is more useful than the silence that preceded it.

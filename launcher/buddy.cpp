@@ -176,6 +176,21 @@ void handleLine(const String& line) {
   snprintf(g_snap.msg, sizeof(g_snap.msg), "%s", doc["msg"] | "");
   g_lastSnapshot = millis();
 
+  // Transcript feed. Only replaced when the key is PRESENT: a keepalive that
+  // omits it should leave the last known lines on screen rather than blank the
+  // page every 10 s.
+  if (doc["entries"].is<JsonArrayConst>()) {
+    int n = 0;
+    for (JsonVariantConst v : doc["entries"].as<JsonArrayConst>()) {
+      if (n >= FEED_MAX) break;
+      const char* s = v.as<const char*>();
+      if (!s || !*s) continue;
+      snprintf(g_snap.feed[n], FEED_CHARS, "%s", s);
+      n++;
+    }
+    g_snap.feedN = n;
+  }
+
   // `prompt` is present only while a permission decision is needed.
   if (doc["prompt"].is<JsonObjectConst>()) {
     JsonObjectConst p = doc["prompt"];
@@ -209,21 +224,20 @@ class RxCB : public NimBLECharacteristicCallbacks {
   }
 };
 
-class ServerCB : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer*, NimBLEConnInfo&) override {
-    g_connected = true;
+// Connection state comes from blecore rather than our own server callbacks:
+// the server has ONE callbacks slot and setCallbacks() replaces it, so owning
+// it here silently disabled the HID keyboard's. See ble_core.h.
+void onConnChange(bool connected) {
+  g_connected = connected;
+  if (connected) {
     g_rxLine = "";
     Serial.println("buddy: host connected");
-  }
-  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
-    g_connected = false;
+  } else {
     g_hasPrompt = false;
-    if (g_running) blecore::refreshAdvertising();
   }
-};
+}
 
-RxCB     g_rxCB;
-ServerCB g_serverCB;
+RxCB g_rxCB;
 
 void sendDecision(const char* decision) {
   if (!g_hasPrompt) return;
@@ -247,8 +261,6 @@ void sendDecision(const char* decision) {
 // decided whether it worked.
 void buildGatt(void* serverPtr) {
   NimBLEServer* server = (NimBLEServer*)serverPtr;
-  server->setCallbacks(&g_serverCB, false);
-
   g_svc = server->createService(SVC_NUS);
   g_rx = g_svc->createCharacteristic(
       CHR_RX, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
@@ -257,7 +269,10 @@ void buildGatt(void* serverPtr) {
   g_svc->start();
 }
 
-void registerGatt() { blecore::registerGatt(buildGatt); }
+void registerGatt() {
+  blecore::registerGatt(buildGatt);
+  blecore::registerConn(onConnChange);
+}
 
 void begin() {
   if (g_running) return;

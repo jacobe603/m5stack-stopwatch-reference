@@ -66,18 +66,12 @@ NimBLECharacteristic* g_input  = nullptr;
 bool                  g_running   = false;
 volatile bool         g_connected = false;
 
-class ServerCB : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer*, NimBLEConnInfo&) override {
-    g_connected = true;
-  }
-  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
-    g_connected = false;
-    // Advertise again so the host can reconnect on its own next time.
-    if (g_running) blecore::refreshAdvertising();
-  }
-};
-
-ServerCB g_serverCB;
+// Connection state comes from blecore, NOT from our own NimBLEServerCallbacks.
+// The server has one callbacks slot and setCallbacks() replaces it, so owning
+// it here meant whichever peripheral built second silently disabled this one -
+// which is how adding the Claude buddy killed the keyboard. blecore owns it and
+// fans out; re-advertising after a disconnect is handled there too.
+void onConnChange(bool connected) { g_connected = connected; }
 
 // ASCII -> HID usage code. Returns 0 for characters this keyboard cannot type,
 // and sets `shift` for the shifted variants.
@@ -159,8 +153,6 @@ bool tapKey(uint8_t modifiers, uint8_t usage) {
 // server itself - blecore does that once, after every builder has run.
 void buildGatt(void* serverPtr) {
   g_server = (NimBLEServer*)serverPtr;
-  g_server->setCallbacks(&g_serverCB, false);
-
   g_hid = new NimBLEHIDDevice(g_server);
   g_input = g_hid->getInputReport(REPORT_ID);
 
@@ -171,7 +163,10 @@ void buildGatt(void* serverPtr) {
   g_hid->setBatteryLevel(100);
 }
 
-void registerGatt() { blecore::registerGatt(buildGatt); }
+void registerGatt() {
+  blecore::registerGatt(buildGatt);
+  blecore::registerConn(onConnChange);
+}
 
 void begin() {
   if (g_running) return;

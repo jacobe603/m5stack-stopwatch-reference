@@ -43,6 +43,19 @@ bool isConnected();
 // --- Live session state, from the heartbeat snapshot -----------------------
 // The desktop sends a snapshot whenever something changes, plus a keepalive
 // every 10 s. No snapshot for ~30 s means the link is stale.
+
+// The transcript feed: `entries` in the snapshot, NEWEST FIRST, lines like
+// "10:42 git push". Copied into fixed storage rather than kept as pointers,
+// because the JsonDocument they arrive in dies with the BLE callback while the
+// draw loop reads them later, on another task.
+//
+// FEED_CHARS is set by the screen, not the protocol: left-aligned Font2 from
+// x=78 runs out of circle at about 43 characters. A feed line is already a
+// summary, so truncating one is cheap - unlike a permission hint, where the
+// dangerous part is at the end.
+constexpr int FEED_MAX   = 6;
+constexpr int FEED_CHARS = 44;
+
 struct Snapshot {
   int  total       = 0;   // all sessions
   int  running     = 0;   // actively generating
@@ -50,6 +63,8 @@ struct Snapshot {
   long tokens      = 0;   // output tokens since the desktop app started
   long tokensToday = 0;   // output tokens since local midnight
   char msg[64]     = "";  // one-line summary, sized for a small display
+  int  feedN       = 0;   // entries actually held
+  char feed[FEED_MAX][FEED_CHARS] = {};
 };
 
 const Snapshot& snapshot();

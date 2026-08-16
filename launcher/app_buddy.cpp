@@ -1,12 +1,15 @@
 // Claude Hardware Buddy screen.
 //
-// Two states:
+// Three idle pages, cycled with BtnB, plus the prompt state:
 //
 //   STATUS  live session counts and the desktop's one-line summary.
 //   STATS   token counters, large. Labelled ACTIVITY, not usage: the protocol
 //           carries no quota, limit, remaining or reset - only output-token
 //           counts - so presenting it as "usage limits" would be a lie in the
 //           one direction that matters.
+//   FEED    the snapshot's `entries` - recent transcript lines, newest first.
+//           The only page that says what Claude is DOING rather than how much
+//           of it there has been.
 //   PROMPT  a permission decision is blocking a session. Big, unmissable, and
 //           answerable with the two buttons.
 //
@@ -31,7 +34,7 @@
 
 namespace {
 
-enum Page : uint8_t { PAGE_STATUS = 0, PAGE_STATS, PAGE_COUNT };
+enum Page : uint8_t { PAGE_STATUS = 0, PAGE_STATS, PAGE_FEED, PAGE_COUNT };
 
 Page     g_page = PAGE_STATUS;
 bool     g_dirty = true;
@@ -197,6 +200,55 @@ void drawStats() {
   M5.Display.endWrite();
 }
 
+// The transcript feed - `entries` in the snapshot. This is the one page that
+// says what Claude is actually DOING rather than how much of it there has been,
+// so it gets the whole screen and no decoration.
+//
+// Left-aligned, not centred like the rest of the app: the lines start with a
+// timestamp, and left alignment puts those in a column you can scan. Ragged
+// centred text would make six log lines harder to read, not prettier.
+void drawFeed() {
+  M5.Display.startWrite();
+  ui::clear();
+
+  const buddy::Snapshot& s = buddy::snapshot();
+  const bool live = buddy::isConnected() && !buddy::isStale();
+
+  ui::text("ACTIVITY FEED", 74, ui::COL_DIM, &fonts::Font2, 1);
+
+  if (s.feedN == 0) {
+    ui::text(live ? "nothing yet" : "not connected", 190,
+             live ? ui::COL_DIM : ui::COL_WARN, &fonts::Font4, 1);
+    ui::text("recent transcript lines", 244, 0x39C7, &fonts::Font2, 1);
+    ui::text("appear here while a", 266, 0x39C7, &fonts::Font2, 1);
+    ui::text("session is running", 288, 0x39C7, &fonts::Font2, 1);
+  } else {
+    // Newest first, per the protocol - so the list reads downward into the
+    // past, and age is shown by fading rather than by a column of times you
+    // would have to actually read to order them.
+    static const uint16_t AGE_COL[buddy::FEED_MAX] = {
+      ui::COL_ACCENT, ui::COL_TEXT, ui::COL_DIM, 0x5AEB, 0x39C7, 0x2965,
+    };
+    M5.Display.setFont(&fonts::Font2);
+    M5.Display.setTextSize(1);
+    M5.Display.setTextDatum(middle_left);
+
+    int y = 152;
+    for (int i = 0; i < s.feedN && i < buddy::FEED_MAX; i++, y += 26) {
+      M5.Display.setTextColor(live ? AGE_COL[i] : ui::COL_DIM, ui::COL_BG);
+      M5.Display.drawString(s.feed[i], 78, y);
+    }
+
+    if (!live) ui::text("stale - link is down", 322, ui::COL_WARN, &fonts::Font2, 1);
+  }
+
+  ui::text("RIGHT  NEXT", 392, 0x39C7, &fonts::Font2, 1);
+
+  ui::batteryArc();
+  ui::flashRedraw();
+  M5.Display.endWrite();
+}
+
 void onEnter() {
   if (!buddy::isRunning()) buddy::begin();
   g_page = PAGE_STATUS;
@@ -249,6 +301,7 @@ void onLoop() {
   if (g_dirty || millis() - g_lastDraw >= 500) {
     if (prompt)                    drawPrompt();
     else if (g_page == PAGE_STATS) drawStats();
+    else if (g_page == PAGE_FEED)  drawFeed();
     else                           drawIdle();
     g_dirty = false;
     g_lastDraw = millis();

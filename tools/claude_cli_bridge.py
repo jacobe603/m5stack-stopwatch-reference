@@ -76,6 +76,12 @@ SESSION_IDLE_S = 300          # a session is "open" if seen within this window
 RUNNING_IDLE_S = 30           # ...and "running" if seen within this one
 HEARTBEAT_S = 5.0
 
+# The `entries` transcript feed. Both numbers mirror FEED_MAX / FEED_CHARS in
+# launcher/buddy.h - the device truncates anyway, but sending pre-trimmed lines
+# keeps the BLE payload short and makes what lands on screen predictable here.
+FEED_MAX = 6
+FEED_CHARS = 43
+
 
 def log(msg: str) -> None:
     print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
@@ -101,6 +107,7 @@ class Bridge:
         self._sessions: dict[str, float] = {}
         self._msg = "idle"
         self._prompt: dict | None = None
+        self._feed: list[str] = []      # newest first, like the desktop's
 
     # --- connection ------------------------------------------------------
 
@@ -182,6 +189,18 @@ class Bridge:
                     NUS_RX, payload[i:i + size], response=False
                 )
 
+    def _push_feed(self, mark: str, text: str) -> None:
+        """Add a line to the transcript feed, newest first.
+
+        `mark` flags the outcome, and deliberately marks only the exceptions:
+        an approved call reads exactly like a desktop feed line, while a denial
+        or an unanswered prompt stands out. The common case should not be
+        decorated - if every line carries a symbol, none of them are read.
+        """
+        line = f"{datetime.now():%H:%M} {mark}{text}".strip()
+        self._feed.insert(0, line[:FEED_CHARS])
+        del self._feed[FEED_MAX:]
+
     def _snapshot(self) -> dict:
         now = time.time()
         self._sessions = {k: v for k, v in self._sessions.items()
@@ -197,6 +216,11 @@ class Bridge:
             "tokens": 0,
             "tokens_today": 0,
         }
+        # Unlike the token counts, this one the CLI CAN populate honestly: the
+        # daemon sees every gated tool call. Omitted entirely when empty, so
+        # the device shows its "nothing yet" state rather than a blank list.
+        if self._feed:
+            snap["entries"] = list(self._feed)
         if self._prompt:
             snap["prompt"] = self._prompt
         return snap
@@ -209,8 +233,13 @@ class Bridge:
     async def ask(self, tool: str, hint: str, session_id: str):
         """Returns 'allow', 'deny', or None for 'no opinion'."""
         self._sessions[session_id or "cli"] = time.time()
+        label = f"{tool}: {hint}" if hint else tool
 
         if not self.connected:
+            # Still worth recording. The feed is the history of what Claude has
+            # been doing, and it should not have a hole in it covering the time
+            # the device happened to be out of range.
+            self._push_feed("? ", label)
             return None
 
         req_id = uuid.uuid4().hex[:12]
@@ -221,6 +250,9 @@ class Bridge:
         self._msg = f"approve: {tool}"
         await self._send_snapshot()
 
+        decision = ""   # bound before the try: the finally block reads it, and
+                        # an unexpected exception must not turn into a NameError
+                        # that hides the real one
         try:
             decision = await asyncio.wait_for(fut, timeout=self.timeout)
         except asyncio.TimeoutError:
@@ -229,6 +261,10 @@ class Bridge:
             self._pending.pop(req_id, None)
             self._prompt = None
             self._msg = f"{tool}: {hint[:40]}" if hint else tool
+            # Record the outcome BEFORE the snapshot goes out, so the message
+            # that clears the prompt also carries the new feed line instead of
+            # it waiting for the next heartbeat.
+            self._push_feed({"once": "", "deny": "x "}.get(decision, "? "), label)
             await self._send_snapshot()
 
         # The device protocol only defines these two. Anything else - most
