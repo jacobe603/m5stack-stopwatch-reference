@@ -101,9 +101,99 @@ Command IDs from `.../models/constants/constants.py`:
 | Load Preset | `0x40` | — |
 | Reboot | `0x11` | `01 11` |
 
+> **`gopro.cpp` deliberately does not implement Set Shutter OFF.** The bytes are listed here for
+> completeness; the firmware has no constant for them. The device is worn on the wrist of someone
+> being shot at, and a mis-tap that stops the camera costs the rest of the period. Set Shutter is
+> explicit on/off rather than a toggle, so a build that only ever sends `03 01 01 01` cannot stop a
+> recording no matter how wrong it is about the camera's state. Stopping is done on the camera.
+
 Responses arrive as notifications on the Command Response characteristic, also TLV:
 `[len][command id][status]`, where **status 0 means success**. Subscribe to it — a non-zero status
 is the only way to learn that a well-formed command was rejected.
+
+#### That notification is the only confirmation a HiLight was taken
+
+`writeValue()` returning true means the BLE stack got an ATT acknowledgement. It says nothing about
+the camera, which is the whole point of the "proves nothing" table in `lessons-learned.md`. So the
+device does not confirm a tag when it sends one - `gopro::hilight()` sets `ACK_PENDING`, and the
+buzz, the rim flash and the `TAGS n` counter all wait for the camera's `[len][18][status]` reply:
+
+| Result | Meaning | Feedback |
+|---|---|---|
+| `ACK_OK` | camera accepted the tag | `BUZZ_TICK` + cyan flash, `TAGS` increments |
+| `ACK_REJECTED` | camera answered non-zero | `BUZZ_ALERT` + red flash, status byte shown |
+| `ACK_TIMEOUT` | no answer within 2 s, or the link dropped | `BUZZ_ALERT` + red flash |
+
+The round trip is tens of milliseconds, so waiting costs nothing perceptible and buys the
+difference between "we sent something" and "the camera took it".
+
+**Confirmation is counted, not state-edged.** Two quick taps run `PENDING -> OK -> PENDING -> OK`,
+and a poll that lands mid-sequence can miss an entire transition - two tags, one buzz. The UI
+watches `hilightsConfirmed()` increase instead, which cannot lose one.
+
+`TAGS n` on the GoPro screen is the count the **camera** confirmed since the app started - it
+deliberately survives a reconnect, because a link dropping mid-game must not zero the number. If the footage
+afterwards contains fewer HiLights than that, the camera deduped or dropped them and the device is
+not the problem - that is the point of showing the number.
+
+### Query: what the camera is actually doing
+
+The device does not guess whether the camera is recording - it asks, once, and is told thereafter.
+This matters because the old screen kept a local `g_recording` flag that was never synced with
+anything, and a wrong flag plus a toggle is how you stop a recording by accident.
+
+IDs from `.../models/constants/constants.py` (`QueryCmdId`) and `.../constants/statuses.py`
+(`StatusId`):
+
+| Name | Value |
+|---|---|
+| `REG_STATUS_VAL_UPDATE` | `0x53` |
+| `UNREG_STATUS_VAL_UPDATE` | `0x73` |
+| `STATUS_VAL_PUSH` (async) | `0x93` |
+| `StatusId.ENCODING` ("recording right now") | `10` |
+| `StatusId.BUSY` | `8` |
+
+Register once, on the **Query** characteristic (`b5f90076`), after the link is secured:
+
+```
+02 53 0A        // [len][REG_STATUS_VAL_UPDATE][ENCODING]
+```
+
+The camera replies immediately with the current value and then **pushes every change unprompted**,
+so there is no polling and no keep-alive cost. Both arrive as notifications on the **Query
+Response** characteristic (`b5f90077`):
+
+```
+05 53 00 0A 01 01     // reply to the registration: ENCODING = 1
+05 93 00 0A 01 00     // later, unsolicited: ENCODING = 0 (stopped)
+ ^  ^  ^  ^  ^  ^
+ |  |  |  |  |  value
+ |  |  |  |  value length
+ |  |  |  status id
+ |  |  status (0 == ok)
+ |  query id
+ packet header
+```
+
+#### The packet header is not a length byte
+
+Command responses are short enough that treating byte 0 as a plain length works, but the real
+framing (OpenGoPro's `Response.accumulate()`) is:
+
+| Bit 7 | Bits 6-5 | Meaning |
+|---|---|---|
+| 1 | - | **Continuation** packet: drop byte 0, append the rest |
+| 0 | `00` | General: length is `b0 & 0x1F` |
+| 0 | `01` | Extended 13-bit: length is `((b0 & 0x1F) << 8) | b1` |
+| 0 | `10` | Extended 16-bit: length is `(b1 << 8) | b2` |
+
+`gopro.cpp` registers for exactly one one-byte status, so its replies always fit a single General
+packet. It therefore **drops** anything with the continuation bit or an extended header rather than
+mis-parsing it - if you register for more statuses, or for a string-valued one, you have to
+implement the accumulator properly first.
+
+A failed registration is not an error condition: `gopro::recording()` simply stays `REC_UNKNOWN`,
+and the UI says so instead of inventing a state.
 
 ### Keep-alive
 

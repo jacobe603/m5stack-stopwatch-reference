@@ -292,9 +292,16 @@ Fix: `setSecurityAuth(true, false, true)` before connecting, `secureConnection()
 connect paths (direct-by-address and scan) funnel through one `secureAndDiscover()` so the step
 cannot be skipped on one of them.
 
+### Verified 2026-09-11 on a HERO12 Black
+
+The ENCODING status readback works: starting and stopping the camera on its own body moved the
+device's display between `REC` and `IDLE` without being asked. The registration reply carries the
+current value, so entering the app while already recording shows `REC` immediately rather than
+waiting for the next change.
+
 ### Verified 2026-08-15 on a HERO12 Black
 
-Record start/stop worked, and HiLight made the camera display "HiLight" on its own screen
+Record start and stop both worked, and HiLight made the camera display "HiLight" on its own screen
 mid-recording. Pairing, bonding, keep-alive and reconnect all confirmed.
 
 ### Design note: best-effort integrations need an ordering rule
@@ -584,3 +591,28 @@ no recovery short of a reboot. `hid.cpp` had it identically.
 A comment that states a postcondition — "these get rebuilt" — is worth checking against the code
 that supposedly provides it. This one was accurate for the single-user case it was written in and
 silently false the moment a second BLE user existed.
+
+### A local mirror of remote state is a liability, not a convenience
+
+The GoPro screen kept `g_recording` as its idea of whether the camera was rolling, and `BtnB` sent
+the opposite of it. The flag was set only by our own button, never reset on entering the app, and
+survived link drops and auto-reconnects — so it was wrong in every case the user did not personally
+cause: camera started on its own shutter button, camera stopped when a card filled, or simply a
+previous visit to the screen. And its one consumer was a **toggle**, which converts "slightly out
+of date" into "stops the recording you are in the middle of".
+
+Two separate fixes, and both were needed:
+
+- **Ask, do not mirror.** The camera will tell you. Register once for `StatusId.ENCODING` on the
+  Query characteristic and it pushes every change unprompted. `gopro::recording()` is now the
+  camera's answer or `REC_UNKNOWN` — there is no third option where we make something up. The UI
+  renders the unknown honestly rather than picking the friendlier-looking guess.
+- **Make the dangerous direction unrepresentable.** Set Shutter is explicit on/off, not a toggle,
+  so a build that never emits `03 01 01 00` cannot stop a recording however confused it gets.
+  `TLV_SHUTTER_OFF` was deleted rather than left unused behind a condition, because a constant that
+  exists is a constant the next edit can reach.
+
+**Rule:** if the authoritative copy of a fact lives on another device, either subscribe to it or
+admit you do not have it. And when being wrong is asymmetric — a missed start costs one button
+press, a spurious stop costs a period of video — do not defend the dangerous direction with a
+condition. Remove it from the program.

@@ -370,12 +370,21 @@ void drawMain() {
 
   // GoPro link state. Only shown once a link has existed, so a session with no
   // camera stays uncluttered. Amber "GP.." means auto-reconnect is retrying -
-  // tags are being lost right now, which is worth seeing.
+  // tags are being lost right now, which is worth seeing. So is amber
+  // "GP NOT REC": the link is fine but the camera is not rolling, so every
+  // HiLight this period is landing in nothing.
   if (gopro::state() != gopro::OFF) {
     const bool linked = gopro::isReady();
     if (linked || gopro::autoReconnectEnabled()) {
-      ui::text(linked ? "GP" : "GP..", 132,
-               linked ? ui::COL_SAVE : ui::COL_WARN, &fonts::Font2, 1);
+      const char* label = "GP..";
+      uint16_t    col   = ui::COL_WARN;
+      if (linked) {
+        label = "GP";
+        col   = ui::COL_SAVE;
+        if (gopro::recording() == gopro::REC_ACTIVE)  label = "GP REC";
+        if (gopro::recording() == gopro::REC_STOPPED) { label = "GP NOT REC"; col = ui::COL_WARN; }
+      }
+      ui::text(label, 132, col, &fonts::Font2, 1);
     }
   }
 
@@ -512,6 +521,14 @@ void onLoop() {
     auto t = M5.Touch.getDetail(0);
     if (t.wasPressed() && t.y < 160) togglePause();
   }
+
+  // The GoPro indicator changes from the BLE task, which cannot dirty the
+  // screen itself. Without this it would only refresh on the clock tick - and
+  // a PAUSED session has no clock tick at all, so "GP NOT REC" between periods
+  // is exactly when it would go stale.
+  static uint8_t s_lastGp = 0xFF;
+  const uint8_t gp = (uint8_t)((gopro::isReady() ? 4 : 0) | gopro::recording());
+  if (gp != s_lastGp) { s_lastGp = gp; g_dirty = true; }
 
   if (g_dirty) {
     drawMain();

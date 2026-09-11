@@ -95,7 +95,7 @@ As built:
 ```
         +---------------------+
        /       12:47           \        session clock, small, top arc
-      |          GP             |       GoPro link, only once one has existed
+      |        GP REC           |       GoPro link + the camera's own recording state
       |          28             |       SHOTS for the goalie you are tracking -
       |                         |       the number you read from three feet away
       |   SV 25      GA 3       |       saves / goals against

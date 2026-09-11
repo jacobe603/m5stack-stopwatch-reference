@@ -423,4 +423,12 @@ void loop() {
   }
 
   if (APPS[g_active]->onLoop) APPS[g_active]->onLoop();
+
+  // AFTER the app, deliberately. A HiLight the camera did not confirm is a
+  // shot with no marker in the video, and during a game that must be felt at
+  // the time rather than discovered in the edit. But the event is one-shot, so
+  // consuming it before dispatching the app would starve the GoPro screen of
+  // the only thing it needs to show WHY the tag failed. The app gets first
+  // refusal; this catches everything it does not handle.
+  if (gopro::takeHilightFailEvent()) ui::buzz(ui::BUZZ_ALERT);
 }

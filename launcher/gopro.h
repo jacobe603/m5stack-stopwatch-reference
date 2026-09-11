@@ -46,9 +46,57 @@ bool        isReady();
 // --- Commands ---
 // All return false if the link is not READY. Each is a single TLV write to the
 // command characteristic.
+//
+// THERE IS DELIBERATELY NO STOP. Set Shutter is explicit on/off rather than a
+// toggle, so a device that only ever sends ON cannot stop a recording however
+// confused it gets about the camera's state - and stopping the camera by
+// accident mid-game costs the whole period. Stop on the camera body.
+// NOTE what the return value means: the BLE write was acknowledged by the
+// stack. It is NOT evidence the camera did anything - an unencrypted link
+// accepts writes and ignores them, which is the trap documented at the top of
+// this file. For HiLight, wait for hilightAck() below.
 bool hilight();             // tag the current moment - the one that matters here
-bool shutter(bool on);      // start / stop recording
+bool startRecording();      // Set Shutter ON. Never OFF - see above.
 bool sleep();               // put the camera to sleep
+
+// --- Did the HiLight actually land? ----------------------------------------
+// The camera answers every command on the Command Response characteristic with
+// [len][cmd id][status], status 0 == accepted. That reply is the only real
+// confirmation a tag was taken; everything before it is us talking to
+// ourselves. hilight() starts a PENDING, and this resolves within a BLE round
+// trip (tens of ms) or times out.
+enum Ack : uint8_t {
+  ACK_NONE,      // nothing sent yet this link
+  ACK_PENDING,   // sent, waiting for the camera
+  ACK_OK,        // the camera accepted it
+  ACK_REJECTED,  // the camera answered with a non-zero status
+  ACK_TIMEOUT,   // no answer at all - link is up but the camera is not talking
+};
+Ack     hilightAck();
+uint8_t hilightAckStatus();   // the camera's status byte when ACK_REJECTED
+
+// Tags the CAMERA confirmed since begin() - deliberately NOT reset on a
+// reconnect, because a link that drops mid-game must not zero the number you
+// are comparing against the footage. If the footage has fewer HiLights than
+// this, the camera deduped or dropped them and the device is not at fault.
+uint32_t hilightsConfirmed();
+
+// One-shot, same contract as takeLinkLostEvent(): true exactly once after a
+// HiLight fails to land. The launcher turns it into an alert buzz so a tag
+// lost during a game is felt at the time, not discovered in the edit.
+bool takeHilightFailEvent();
+
+// --- What the camera says it is doing --------------------------------------
+// Not what we asked it to do. The device registers for status pushes on the
+// Query characteristic, so this is the camera's own report; it stays UNKNOWN
+// until the camera has actually said something, and returns to UNKNOWN the
+// moment the link drops. Never render a guess as if it were this.
+enum Rec : uint8_t {
+  REC_UNKNOWN,   // no link, or the camera has not reported yet
+  REC_STOPPED,
+  REC_ACTIVE,
+};
+Rec recording();
 
 // Call from the LAUNCHER loop, every iteration, regardless of which app is
 // active. Sends the keep-alive the camera needs to hold the link open, and

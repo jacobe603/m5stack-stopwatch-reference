@@ -46,7 +46,7 @@ direction, or land on a segment to jump to it. Touch never opens an app; that st
 | **Shot counter** | Two goalies selected by screen orientation; save/goal on the buttons, hold to remove; time of possession from the same flip; every shot fires a GoPro HiLight and appends to a session CSV | on device, not yet at a rink |
 | **Stopwatch** | Start/stop, lap, reset | yes |
 | **Wi-Fi time** | Syncs the RTC from NIST, then shuts the radio down | built, untested |
-| **GoPro** | Pair, record start/stop, HiLight tagging | **yes, HERO12 Black** |
+| **GoPro** | Pair, start recording, camera-confirmed HiLight tagging, recording state read back from the camera | **yes, HERO12 Black** |
 | **BLE keyboard** | Types a string from `config.h` into any BLE HID host | **yes, Windows 11** |
 | **Claude buddy** | Live Claude session state, a transcript activity feed, and permission prompts answered from the device | **yes, desktop and CLI** |
 | **Session logs** | Serves the session CSVs over Wi-Fi so they can be synced against video | **yes, downloaded and checked** |
@@ -80,7 +80,7 @@ RTC:       2026-08-15 16:13:16        IMU: bmi270
 | **Touch covers the whole panel** | The `x_max = 233` config looked like it would clamp to a quadrant. It does not — taps spanned x 24..452, y 20..462. Single-point, no calibration needed. |
 | **Vibration motor works** | `setVibration(200)` for 60 ms is clearly felt. |
 | **IMU reads in g, +Z out of the screen** | Face-up: `az = +1.01`, `ax`/`ay` ≈ 0.01-0.05. No axis correction needed. |
-| **GoPro BLE control works** | HERO12 Black: pairing, record start/stop and HiLight tagging all confirmed. |
+| **GoPro BLE control works** | HERO12 Black: pairing, start recording and HiLight tagging all confirmed. The device deliberately cannot *stop* a recording, and reads the camera's own ENCODING status rather than guessing — `REC`/`IDLE` verified tracking the camera on hardware. See `ble.md`. |
 
 **All nine open questions are closed.** The hardware is characterised. What remains unmeasured is
 battery runtime — the figures in [`power-management.md`](power-management.md) are arithmetic, not

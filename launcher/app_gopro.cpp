@@ -11,10 +11,35 @@
 //
 // Controls:
 //   BtnA click -> HiLight tag  (or connect, when not linked)
-//   BtnB click -> start / stop recording
+//   BtnB click -> HiLight tag while the camera is recording, otherwise START
 //   BtnA hold  -> disconnect
 //   BtnB hold  -> forget bonds (needed before re-pairing a camera)
 //   Both held  -> exit to launcher
+//
+// ONCE THE CAMERA IS ROLLING, EITHER BUTTON TAGS. Tagging is the thing you do
+// under pressure, without looking, with a puck coming at you - so it must not
+// depend on picking the right button. The only moment the two buttons differ
+// is before recording starts, which is the one moment you are not busy.
+//
+// WHY THERE IS NO STOP. This screen used to toggle recording from a local
+// flag that was never synced with the camera: it was not reset on entry and
+// survived link drops, so whenever it disagreed with reality - because the
+// camera had been started on its own shutter button, say - a tap sent STOP.
+// Losing a period of video to a mis-tap is not a fair trade for the
+// convenience of stopping from your wrist, so the device can now only ever
+// start. Stop on the camera.
+//
+// CONFIRMATION COMES FROM THE CAMERA. Tapping used to buzz immediately on
+// writeValue() returning true, which proves only that the BLE stack accepted
+// the bytes - the camera can and does ignore commands. The buzz and the rim
+// flash now wait for the camera's own command response (tens of ms), so what
+// you feel means "the camera took the tag", not "we sent something". A tag
+// that is rejected or unanswered buzzes BUZZ_ALERT instead, and the confirmed
+// count on screen is the number to compare against the tags in the footage.
+//
+// The screen also no longer guesses. It registers for the camera's ENCODING
+// status and shows what the CAMERA reports; when the camera has not said
+// anything yet it says so, rather than showing a red REC it cannot vouch for.
 //
 // To pair, the camera must be in pairing mode:
 //   HERO12: Preferences -> Connections -> Connect Device -> Quik App
@@ -26,16 +51,71 @@
 
 namespace {
 
-bool     g_recording = false;
-bool     g_dirty     = true;
-uint32_t g_lastDraw  = 0;
-char     g_toast[32] = "";
+bool     g_dirty      = true;
+uint32_t g_lastDraw   = 0;
+char     g_toast[32]  = "";
 uint32_t g_toastUntil = 0;
+
+// Only ever used while the camera's own state is UNKNOWN, to say what we did
+// rather than what we think happened. 0 = nothing sent this session.
+uint32_t g_startSentAt = 0;
+
+// Edge detection on the CONFIRMED COUNT, not on the ack state. Tapping twice
+// quickly goes PENDING -> OK -> PENDING -> OK, and a state-based edge can miss
+// the middle of that entirely if a poll lands between the two - two tags, one
+// buzz. Counting what the camera confirmed cannot miss one.
+uint32_t g_lastOk = 0;
+
+// One implementation, two callers - the whole point of the change is that the
+// buttons cannot diverge in behaviour.
+void tagHilight();
+void pollHilightAck();
 
 void toast(const char* s) {
   snprintf(g_toast, sizeof(g_toast), "%s", s);
   g_toastUntil = millis() + 1500;
   g_dirty = true;
+}
+
+// Send only. The feedback happens in pollHilightAck() when the camera answers,
+// because feedback before the answer would be a claim we cannot support.
+void tagHilight() {
+  if (!gopro::hilight()) {
+    toast("send failed");
+    ui::buzz(ui::BUZZ_LONG);
+  }
+  g_dirty = true;
+}
+
+// Turn the camera's answers into haptics and flashes - one per answer.
+void pollHilightAck() {
+  const uint32_t ok = gopro::hilightsConfirmed();
+  if (ok != g_lastOk) {
+    const bool gained = ok > g_lastOk;   // a reset is not a tag
+    g_lastOk = ok;
+    if (gained) {
+      toast("HILIGHT OK");
+      ui::buzz(ui::BUZZ_TICK);
+      ui::flash(ui::COL_ACCENT);
+    }
+  }
+
+  // Consuming the event here is also what stops the launcher turning the same
+  // failure into a second alert buzz - this screen already explains it.
+  if (gopro::takeHilightFailEvent()) {
+    // Check the status byte, not the ack state: a second tag sent in the
+    // meantime has already moved the state on, but the byte is still the
+    // reason this one failed.
+    if (gopro::hilightAckStatus() != 0) {
+      char msg[32];
+      snprintf(msg, sizeof(msg), "REJECTED (%u)", (unsigned)gopro::hilightAckStatus());
+      toast(msg);
+    } else {
+      toast("NO REPLY");
+    }
+    ui::buzz(ui::BUZZ_ALERT);
+    ui::flash(ui::COL_GOAL);
+  }
 }
 
 void draw() {
@@ -58,9 +138,28 @@ void draw() {
   }
 
   if (st == gopro::READY) {
-    // Recording state is the thing you most need to confirm at a glance.
-    ui::text(g_recording ? "REC" : "IDLE", 232,
-             g_recording ? ui::COL_GOAL : ui::COL_DIM, &fonts::Font7, 2);
+    // Recording state is the thing you most need to confirm at a glance - so
+    // it must be the camera's answer or an admission that we have none. Font4
+    // rather than Font7: the 7-segment font has no letters in it.
+    switch (gopro::recording()) {
+      case gopro::REC_ACTIVE:
+        ui::text("REC", 232, ui::COL_GOAL, &fonts::Font4, 2);
+        break;
+      case gopro::REC_STOPPED:
+        ui::text("IDLE", 232, ui::COL_DIM, &fonts::Font4, 2);
+        break;
+      default:
+        ui::text("REC ?", 224, ui::COL_WARN, &fonts::Font4, 1);
+        if (g_startSentAt) {
+          char sent[32];
+          snprintf(sent, sizeof(sent), "START sent %us ago",
+                   (unsigned)((millis() - g_startSentAt) / 1000));
+          ui::text(sent, 256, ui::COL_DIM, &fonts::Font2, 1);
+        } else {
+          ui::text("camera has not reported", 256, ui::COL_DIM, &fonts::Font2, 1);
+        }
+        break;
+    }
   } else {
     ui::text("put camera in", 210, 0x39C7, &fonts::Font2, 1);
     ui::text("pairing mode first", 234, 0x39C7, &fonts::Font2, 1);
@@ -68,14 +167,29 @@ void draw() {
     ui::text("Connect Device", 284, 0x39C7, &fonts::Font2, 1);
   }
 
+  // The count of tags the CAMERA confirmed on this link. This is the number to
+  // check against the footage - if the camera shows fewer, it deduped them and
+  // the device is not at fault.
+  if (st == gopro::READY) {
+    char tags[24];
+    snprintf(tags, sizeof(tags), "TAGS %u", (unsigned)gopro::hilightsConfirmed());
+    ui::text(tags, 288, ui::COL_ACCENT, &fonts::Font4, 1);
+    if (gopro::hilightAck() == gopro::ACK_PENDING) {
+      ui::text("waiting for camera", 314, ui::COL_DIM, &fonts::Font2, 1);
+    }
+  }
+
   if (g_toastUntil && millis() < g_toastUntil) {
-    ui::text(g_toast, 320, ui::COL_ACCENT, &fonts::Font4, 1);
+    ui::text(g_toast, 342, ui::COL_ACCENT, &fonts::Font4, 1);
   } else if (gopro::lastError()[0]) {
-    ui::text(gopro::lastError(), 320, ui::COL_GOAL, &fonts::Font2, 1);
+    ui::text(gopro::lastError(), 342, ui::COL_GOAL, &fonts::Font2, 1);
   }
 
   if (st == gopro::READY) {
-    ui::text("LEFT HILIGHT  RIGHT REC", 372, 0x39C7, &fonts::Font2, 1);
+    ui::text(gopro::recording() == gopro::REC_ACTIVE
+               ? "EITHER BUTTON = HILIGHT"
+               : "LEFT HILIGHT  RIGHT START",
+             372, 0x39C7, &fonts::Font2, 1);
   } else {
     ui::text("LEFT CONNECT  RIGHT FORGET", 372, 0x39C7, &fonts::Font2, 1);
   }
@@ -90,10 +204,13 @@ void onEnter() {
   g_dirty = true;
   g_lastDraw = 0;
   g_toastUntil = 0;
+  g_startSentAt = 0;   // never carry a claim across a visit to another app
+  g_lastOk = gopro::hilightsConfirmed();   // do not re-announce older tags
 }
 
 void onLoop() {
   gopro::service();
+  pollHilightAck();
 
   const gopro::State st = gopro::state();
   const bool busy = (st == gopro::SCANNING || st == gopro::CONNECTING ||
@@ -102,14 +219,7 @@ void onLoop() {
   if (!busy) {
     if (M5.BtnA.wasClicked()) {
       if (st == gopro::READY) {
-        if (gopro::hilight()) {
-          toast("HILIGHT");
-          ui::buzz(ui::BUZZ_TICK);
-          ui::flash(ui::COL_ACCENT);
-        } else {
-          toast("send failed");
-          ui::buzz(ui::BUZZ_LONG);
-        }
+        tagHilight();
       } else {
         gopro::connect();
         ui::buzz(ui::BUZZ_TICK);
@@ -118,10 +228,18 @@ void onLoop() {
     }
 
     if (M5.BtnB.wasClicked() && st == gopro::READY) {
-      const bool want = !g_recording;
-      if (gopro::shutter(want)) {
-        g_recording = want;
-        toast(want ? "RECORDING" : "STOPPED");
+      // While the camera is rolling this button IS the HiLight button, same as
+      // the left one. There is nothing else worth doing to a running camera
+      // from here, and a wrong guess about which button to press costs a tag.
+      //
+      // Before that, it starts. Start only - if the camera's state is merely
+      // unknown we still send START, because sending it twice is harmless and
+      // never sending it loses the recording.
+      if (gopro::recording() == gopro::REC_ACTIVE) {
+        tagHilight();
+      } else if (gopro::startRecording()) {
+        g_startSentAt = millis();
+        toast("START SENT");
         ui::buzz(ui::BUZZ_DOUBLE);
       } else {
         toast("send failed");
@@ -164,7 +282,7 @@ void onExit() {
 
 const App APP_GOPRO = {
   "GOPRO",
-  "hilight / record",
+  "hilight / start rec",
   ui::COL_ACCENT,
   onEnter,
   onLoop,
