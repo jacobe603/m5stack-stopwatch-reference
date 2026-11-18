@@ -195,6 +195,9 @@ implement the accumulator properly first.
 A failed registration is not an error condition: `gopro::recording()` simply stays `REC_UNKNOWN`,
 and the UI says so instead of inventing a state.
 
+Planned: registering battery, remaining video time and SD status as well — see
+`shot-counter.md`, "GoPro improvements — planned", including why the accumulator has to come first.
+
 ### Keep-alive
 
 The camera drops an idle BLE link. The documented keep-alive is a **write of setting 91 (`LED`)

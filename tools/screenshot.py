@@ -4,7 +4,7 @@ The panel is a framebuffer panel - every draw lands in a 468x468 RGB565 buffer
 in PSRAM - so the device can read its own pixels back and stream them out.
 These are real device pixels, not a mock-up or a photograph.
 
-    python tools/screenshot.py --port COM5 --out docs/img/shot-counter.png
+    python tools/screenshot.py --port COM7 --out docs/img/shot-counter.png
 
 Capture goes over SERIAL, not the device's Wi-Fi server, because that server
 only runs while the SESSION LOGS app is open and could therefore only ever
@@ -117,9 +117,9 @@ def read_exact(ser, n, stall_s=8.0, progress=False):
     if len(buf) != n:
         raise RuntimeError(
             "short read: got %d of %d bytes after %.1fs (stalled %.1fs).\n"
-            "  Another task may be writing to the same serial port mid-dump -\n"
-            "  the BLE callbacks log to Serial from their own task, so a live\n"
-            "  Claude buddy link can interleave text into the pixel stream."
+            "  Something else wrote to the serial port mid-dump - most often\n"
+            "  the boot messages right after a reset, or GoPro BLE callbacks\n"
+            "  logging from their own task. Wait a few seconds and retry."
             % (len(buf), n, time.time() - started, stall_s)
         )
     return bytes(buf)
@@ -183,7 +183,7 @@ def write_png(path, w, h, rows):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", required=True, help="e.g. COM5")
+    ap.add_argument("--port", required=True, help="e.g. COM7")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--out", default="screenshot.png")
     ap.add_argument(

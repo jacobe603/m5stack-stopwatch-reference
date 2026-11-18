@@ -38,19 +38,7 @@
 // Read "M3.2.0" as "month 3, week 2, weekday 0 (Sunday)".
 #define TZ_POSIX "CST6CDT,M3.2.0,M11.1.0"
 
-// --- BLE keyboard (HID) ----------------------------------------------------
-// The string the BLE KEYBOARD app types on a button press. The motivating use
-// is a username at a sign-in screen.
-//
-// SECURITY: anything compiled into the firmware can be recovered from a flash
-// dump by anyone holding the device, and the device will type it to any host
-// it is bonded with. A username is reasonable to store this way. A password is
-// not - treat this as "saves typing", never as a secret store.
-#define HID_TEXT "your-username"
-
-// The device BLE name. Windows shows this in its Bluetooth device list.
-//
-// It MUST START WITH "Claude" if you want the CLAUDE BUDDY app - the Claude
-// desktop device picker filters its scan list on that prefix. NimBLE has a
-// single global device name, so this one string serves both.
-#define HID_DEVICE_NAME "Claude StopWatch"
+// --- BLE --------------------------------------------------------------------
+// The name this device gives the GoPro when it pairs. Optional; the sketch
+// defaults to "Goalie StopWatch".
+#define BLE_DEVICE_NAME "Goalie StopWatch"

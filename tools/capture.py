@@ -5,8 +5,8 @@ disappears and re-enumerates across a reset. This script waits for the port to
 appear, opens it, and reads for a fixed number of seconds.
 
 Usage:
-    python tools/capture.py --port COM5 --seconds 20
-    python tools/capture.py --port COM5 --seconds 20 --out capture.txt
+    python tools/capture.py --port COM7 --seconds 20
+    python tools/capture.py --port COM7 --seconds 20 --out capture.txt
 
 DO NOT use --reset on this board. On the ESP32-S3 native USB-Serial/JTAG,
 toggling DTR/RTS drives the boot straps and drops the chip into ROM download
@@ -38,7 +38,7 @@ def wait_for_port(port, timeout=15.0):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", required=True, help="e.g. COM5")
+    ap.add_argument("--port", required=True, help="e.g. COM7")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--seconds", type=float, default=20.0)
     ap.add_argument("--out", default=None, help="also write the capture to this file")

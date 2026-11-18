@@ -55,10 +55,9 @@ bool navChordActive();
 // Lets an app ask to be closed programmatically.
 void requestExitToLauncher();
 
-// Force the launcher to open a specific app, from anywhere. Used when
-// something time-critical arrives in the background - a Claude permission
-// prompt blocks a session until it is answered, so it must interrupt whatever
-// is on screen rather than wait to be found.
+// Force the launcher to open a specific app, from anywhere - for something
+// time-critical arriving in the background that must interrupt whatever is on
+// screen rather than wait to be found. Currently unused.
 void requestApp(const App* app);
 
 // --- Registered apps -------------------------------------------------------
@@ -66,7 +65,5 @@ extern const App APP_SHOTCOUNTER;
 extern const App APP_STOPWATCH;
 extern const App APP_WIFI;
 extern const App APP_GOPRO;
-extern const App APP_HID;
-extern const App APP_BUDDY;
 extern const App APP_LOGS;
 extern const App APP_SETTINGS;

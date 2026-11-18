@@ -6,7 +6,7 @@
 //
 // Build/flash:
 //   arduino-cli compile --fqbn m5stack:esp32:m5stack_stopwatch launcher
-//   arduino-cli upload  --fqbn m5stack:esp32:m5stack_stopwatch -p COM5 launcher
+//   arduino-cli upload  --fqbn m5stack:esp32:m5stack_stopwatch -p COM7 launcher
 //
 // If the screen stays dark, PSRAM is not set to OPI - see build-setup.md.
 // If serial is silent and the green LED is flashing, the board is in download
@@ -24,8 +24,6 @@
 #include "apps.h"
 #include "ui.h"
 #include "gopro.h"
-#include "hid.h"
-#include "buddy.h"
 #include "ble_core.h"
 #include "logfile.h"
 
@@ -35,9 +33,9 @@
 #if __has_include("config.h")
   #include "config.h"
 #endif
-#ifndef HID_DEVICE_NAME
-  // Must start with "Claude" for the Claude desktop picker to show it.
-  #define HID_DEVICE_NAME "Claude StopWatch"
+#ifndef BLE_DEVICE_NAME
+  // The name the GoPro records for this device when it pairs.
+  #define BLE_DEVICE_NAME "Goalie StopWatch"
 #endif
 #ifndef TZ_POSIX
   #define TZ_POSIX "UTC0"
@@ -51,8 +49,6 @@ const App* const APPS[] = {
   &APP_STOPWATCH,
   &APP_WIFI,
   &APP_GOPRO,
-  &APP_HID,
-  &APP_BUDDY,
   &APP_LOGS,
   &APP_SETTINGS,
 };
@@ -308,28 +304,9 @@ void setup() {
 
   M5.Display.setBrightness(loadBrightness());
 
-  // Register every BLE service builder BEFORE anything can bring the stack up.
-  // NimBLE will not register a service added after the server starts, and the
-  // failure is intermittent and remote-side, which makes it miserable to debug.
-  hid::registerGatt();
-  buddy::registerGatt();
-
   // Set the BLE name before anything can bring the stack up - it is baked in
-  // at init() and cannot be changed afterwards. It must start with "Claude"
-  // for the Claude desktop device picker to list it (see buddy.h).
-  blecore::setName(HID_DEVICE_NAME);
-
-  // Optional: come up as a BLE keyboard immediately, so it is already
-  // advertising before anyone opens an app. See hid.h for what this can and
-  // cannot do at a Windows sign-in screen.
-
-  g_sys.begin("sys", true);
-  const bool hidAuto = g_sys.getBool("hidauto", false);
-  g_sys.end();
-  if (hidAuto) {
-    hid::begin();
-    Serial.println("HID: auto-start enabled, advertising");
-  }
+  // at init() and cannot be changed afterwards.
+  blecore::setName(BLE_DEVICE_NAME);
 }
 
 void loop() {
@@ -343,14 +320,6 @@ void loop() {
   // care about BLE plumbing.
   gopro::service();
   if (gopro::takeLinkLostEvent()) ui::buzz(ui::BUZZ_ALERT);
-
-  // A Claude permission prompt blocks a session until answered, so it takes
-  // over the screen from wherever you are rather than waiting to be found.
-  buddy::service();
-  if (buddy::takeNewPromptEvent()) {
-    ui::buzz(ui::BUZZ_ALERT);
-    requestApp(&APP_BUDDY);
-  }
 
   if (g_pendingApp) {
     const App* want = g_pendingApp;

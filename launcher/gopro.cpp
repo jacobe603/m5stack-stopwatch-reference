@@ -351,9 +351,8 @@ void begin() {
   g_hiOk = 0;
   g_hiAck = ACK_NONE;
   g_hiStatus = 0;
-  // Shared with the HID keyboard, which is a peripheral while this is a
-  // central. blecore owns init/deinit and the security policy so neither can
-  // pull the stack out from under the other.
+  // blecore owns init/deinit and the security policy, so a future second BLE
+  // user cannot pull the stack out from under this one.
   blecore::acquire();
   g_stackUp = true;
   g_state = IDLE;

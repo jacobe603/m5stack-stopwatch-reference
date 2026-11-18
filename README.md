@@ -29,14 +29,14 @@ transparent because the round glass genuinely has none.
 | ![Launcher](docs/img/launcher.png) | ![Shot counter](docs/img/shot-counter.png) | ![Stopwatch](docs/img/stopwatch.png) |
 | Ring shows position in the app list; slide a finger around the rim to move through it | Saves, goals, save percentage and time of possession, all driven by two buttons and a flip | Start/stop, lap, reset |
 
-| Claude buddy | Usage limits | Session logs |
-|---|---|---|
-| ![Claude buddy](docs/img/claude-buddy.png) | ![Usage limits](docs/img/usage-limits.png) | ![Session logs](docs/img/session-logs.png) |
-| Live Claude session state over BLE | 5-hour and 7-day subscription windows | CSV export over Wi-Fi |
+| Session logs |
+|---|
+| ![Session logs](docs/img/session-logs.png) |
+| CSV export over Wi-Fi |
 
 ## Apps
 
-`launcher/` is one sketch containing an app shell and eight apps. `BtnB` (right) cycles, `BtnA`
+`launcher/` is one sketch containing an app shell and six apps. `BtnB` (right) cycles, `BtnA`
 (left) opens, **both buttons held** returns to the launcher from anywhere. The launcher's position
 ring is also a **dial** — slide a finger around the rim to move through the apps in either
 direction, or land on a segment to jump to it. Touch never opens an app; that stays a button.
@@ -47,10 +47,8 @@ direction, or land on a segment to jump to it. Touch never opens an app; that st
 | **Stopwatch** | Start/stop, lap, reset | yes |
 | **Wi-Fi time** | Syncs the RTC from NIST, then shuts the radio down | built, untested |
 | **GoPro** | Pair, start recording, camera-confirmed HiLight tagging, recording state read back from the camera | **yes, HERO12 Black** |
-| **BLE keyboard** | Types a string from `config.h` into any BLE HID host | **yes, Windows 11** |
-| **Claude buddy** | Live Claude session state, a transcript activity feed, and permission prompts answered from the device | **yes, desktop and CLI** |
 | **Session logs** | Serves the session CSVs over Wi-Fi so they can be synced against video | **yes, downloaded and checked** |
-| **Settings** | Brightness, device info, BLE-keyboard auto-start | yes |
+| **Settings** | Brightness, device info | yes |
 
 ---
 
@@ -109,11 +107,11 @@ trust yours and tell us.
 
 ```bash
 arduino-cli compile --fqbn m5stack:esp32:m5stack_stopwatch --build-path .build validate
-arduino-cli upload  --fqbn m5stack:esp32:m5stack_stopwatch -p COM5 validate
-python tools/capture.py --port COM5 --seconds 20
+arduino-cli upload  --fqbn m5stack:esp32:m5stack_stopwatch -p COM7 validate
+python tools/capture.py --port COM7 --seconds 20
 ```
 
-Replace `COM5` with whatever `arduino-cli board list` reports. Use
+Replace `COM7` with whatever `arduino-cli board list` reports. Use
 [`tools/capture.py`](tools/capture.py) rather than `arduino-cli monitor` — see the serial trap
 below. Pass `--build-path` to keep a warm build cache: a cold build of `launcher/` takes about
 450 s, an incremental one about 40 s.
@@ -125,7 +123,7 @@ below. Pass `--build-path` to keep a warm build cache: a cold build of `launcher
 `app3M_fat9M_16MB` partition giving 3 MB app + 9.9 MB FATFS. No board-menu changes needed.
 
 **Download mode:** hold the power button ~2 s until the internal green LED lights, then release.
-The device enumerates as `VID_303A&PID_1001` (Espressif USB-Serial/JTAG) — on this machine, COM5.
+The device enumerates as `VID_303A&PID_1001` (Espressif USB-Serial/JTAG) — on this machine, COM7.
 
 ## Five things that will cost you an evening
 
@@ -185,7 +183,6 @@ Lay out radially from **(234, 234)**.
 | [`llm-development.md`](llm-development.md) | **How this repo is built for LLM-assisted firmware work**, and why |
 | [`tools/capture.py`](tools/capture.py) | Bounded serial capture that does not trip download mode, and survives a reset |
 | [`tools/screenshot.py`](tools/screenshot.py) | Pulls the panel's framebuffer over USB and writes a PNG — real pixels, no camera |
-| [`tools/claude_cli_bridge.py`](tools/claude_cli_bridge.py) | Bridges Claude Code CLI permission prompts to the device over BLE |
 | [`docs/`](docs/) | Official C152 datasheet PDF |
 
 ## The shot counter, in one paragraph
@@ -215,11 +212,7 @@ Stated plainly rather than left for someone to discover:
   as a station, so files come off after the game, not at the rink. A SoftAP mode would fix that and
   is not built.
 - **Battery runtime is arithmetic, never measured.** The figures in
-  [`power-management.md`](power-management.md) are estimates, and less trustworthy now that BLE can
-  run continuously for the Claude buddy.
-- **The Claude buddy link is unencrypted** and reports `"sec": false` honestly. Transcript snippets
-  and tool-call hints cross it in the clear. Fixing it needs per-service security, because NimBLE's
-  IO capability is global and changing it would alter pairing for the keyboard and the GoPro.
+  [`power-management.md`](power-management.md) are estimates.
 - **Speaker and microphone are documented but never run.** See [`audio.md`](audio.md).
 
 ## License

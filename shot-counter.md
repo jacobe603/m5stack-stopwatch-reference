@@ -223,7 +223,7 @@ wall-clock, so pauses between drills or between periods do not inflate the shot 
 | 1 | `launcher/` app shell + shot counter MVP — save/goal/remove, haptics, big-number display, NVS on every event | **built, on device, lightly tested** |
 | 1b | Supporting apps — stopwatch, Wi-Fi/NTP time sync, brightness settings | **built, untested** |
 | 1c | GoPro BLE HiLight — every shot tags the moment in the recording | **done, verified on a HERO12** |
-| 1d | Launcher grew a BLE keyboard and a Claude buddy — see `ble.md`, `claude-buddy.md` | **done, both verified** |
+| 1d | Launcher grew a BLE keyboard and a Claude buddy | **removed 2026-11-17** for the hockey build; tag `full-launcher-with-buddy-hid` |
 | 2 | Team modes — separate counters selected by screen orientation | **built; flip-switch and haptics untested on ice** |
 | 2b | Time of possession — the same flip splits playing time between the teams | **built, verified against a real session log** |
 | 3 | Session lifecycle — explicit stop, end-of-session summary screen, per-period splits | not started |
@@ -232,6 +232,7 @@ wall-clock, so pauses between drills or between periods do not inflate the shot 
 | 5 | Export — Wi-Fi serving CSV, file index on port 80 | **done, verified: joins the LAN in `config.h` as a station** |
 | 5b | SoftAP export, for a rink with no usable Wi-Fi | not started |
 | 6 | Power tuning — measured runtime, dim/blank policy, verify a 90-minute session | not started |
+| 7 | GoPro hardening — camera battery + card space, tag-or-alert, auto-connect at boot, reconnect robustness + regression checklist. See "GoPro improvements — planned" | not started; **battery + card first** |
 
 The counter is worth using for a real practice before any of the rest. The things most likely to be
 wrong are the haptic vocabulary and whether the number is readable at a glance — only ice time will
@@ -293,6 +294,144 @@ symmetric, so it largely cancels — but a stretch of play where the device is n
 silently credited to whoever was last live. Whether flipping continuously is sustainable while
 actually watching a game is unproven; if it is not, the fallback is a button or touch zone for
 possession instead of orientation.
+
+---
+
+## GoPro improvements — planned
+
+Written up 2026-11-17, not built. Ordered by the owner's priority, not by size. The theme: today
+every shot is tagged *if nothing went wrong*, and several failure modes are silent.
+
+### 1. Camera battery and card space on the shot counter — HIGH PRIORITY
+
+The "will it last the game?" check before puck drop, and a warning before it runs out mid-period.
+Show both next to the existing `GP` status label, and buzz an alert when either crosses a low
+threshold during a session.
+
+How: the same status subscription that already reports recording state (`REG_STATUS_VAL_UPDATE`
+on the Query characteristic — see `ble.md`, "Is the camera recording?"). Register more status IDs
+and the camera pushes changes on its own, with no polling. Candidate IDs, **UNVERIFIED** — confirm
+against OpenGoPro's `statuses.py` before use, the same way `ENCODING = 10` was:
+
+| Status | ID (unverified) | Value |
+|---|---|---|
+| Internal battery percentage | `70` | 1 byte, 0-100 |
+| Remaining video time | `35` | 4 bytes, seconds at current settings |
+| SD card status | `33` | 1 byte, 0 = OK (other values: full, missing, error) |
+
+Remaining *video time* beats remaining space: it is in the unit you actually care about.
+
+**Prerequisite trap:** `gopro.cpp` currently registers exactly one one-byte status and therefore
+drops any extended or continuation packet. Registering several statuses, one of them 4 bytes
+wide, means implementing the real packet accumulator (`ble.md`, "The packet header is not a
+length byte") and parsing a reply that carries several `[id][len][value]` entries. Do that first,
+or the new values will be silently dropped and the screen will show nothing.
+
+### 2. A shot that cannot be tagged must not be silent
+
+`addEvent()` only sends a HiLight `if (gopro::isReady())`. When the link is down, the shot gets the
+normal save/goal buzz and no marker, with no alert. (A tag that IS sent and then rejected or
+unanswered already buzzes `BUZZ_ALERT` via `takeHilightFailEvent()`.)
+
+- **Alert buzz** when a shot cannot be tagged because the link is down — only if a camera has been
+  paired, so a session without a camera stays quiet.
+- **Tag-result column in the session CSV**: `confirmed` / `rejected` / `timeout` / `no-link`. The
+  CSV exists to be reconciled against the video, so it should say which shots have no marker and
+  must be found by hand. The ack resolves tens of ms after the row is written, so either update
+  the row afterwards or write the result on a follow-up row. Changes the CSV format; does **not**
+  touch `Persist`, so no `PERSIST_VERSION` bump.
+
+### 3. Reconnect to the paired camera at power-on
+
+Today auto-reconnect turns on only after a successful link *in the current boot*, and the peer
+address is held in RAM only. After any power cycle — including an accidental double-press of the
+power button mid-game — nothing is tagged until someone opens the GoPro app and connects. Store
+the peer address in NVS on a successful link, clear it on `forgetBonds()`, and start the
+background connect from `setup()` when one is stored.
+
+### 4. Feel "camera not recording"
+
+The shot counter already shows amber `GP NOT REC`, which helps nobody face down or watching the
+ice. Buzz an alert when the camera goes from recording to stopped during a session (battery, full
+card, overheating), and when the first shot of a session is logged while the camera is not rolling.
+
+### 5. Start recording from the shot counter
+
+Avoids switching to the GoPro app to press start. Undecided between (a) auto-send Start when a
+session begins and the camera reports stopped, and (b) a deliberate gesture such as a touch on the
+`GP` label. **Stop stays impossible from the device** either way — see `gopro.h`.
+
+### 6. Launcher order
+
+Move GoPro to second, right after the shot counter. Consider booting straight into the shot
+counter instead of the launcher.
+
+### 7. Connection robustness — "I have to reset the camera and re-pair"
+
+**The symptom (owner, 2026-11-17):** sometimes the device cannot reconnect until every connection
+is reset on the camera and the two are paired again. The goal is a link that comes back on its own
+at every new game and after every camera reboot, including a battery pull or swap.
+
+**What re-pairing fixes.** Bonding leaves a key on both sides. If only one side loses its key, they
+can no longer encrypt, and the GoPro ignores commands on an unencrypted link (`gopro.h`). A fresh
+pair on both sides is the only thing that clears it — hence the workaround. The code has these
+ways to get there:
+
+- **The device keeps only 3 bonds** (`CONFIG_BT_NIMBLE_MAX_BONDS 3` in NimBLE-Arduino's
+  `nimconfig.h`; bonds persist in NVS, `CONFIG_BT_NIMBLE_NVS_PERSIST 1`). When full, NimBLE
+  silently evicts the oldest (`ble_store_util_status_rr`). Until 2026-11-17 the BLE keyboard and
+  the Claude buddy bonded every Windows PC and Claude client into the same 3 slots, so the GoPro's
+  key could be evicted while the camera kept its own: the camera then refuses a fresh pair outside
+  pairing mode. **Probably the main historical cause, and removing those apps should remove it.**
+  Confirm before assuming it is fixed.
+- **`forgetBonds()` calls `deleteAllBonds()`**, not just the camera's bond.
+- **The reverse case is not recovered.** If the camera loses its key (camera reset, or a phone
+  pairing replaced ours), `secureConnection()` fails, the device shows "pairing failed - forget
+  bonds and retry", and auto-reconnect retries the same stale key forever.
+
+**Fixes, in order:**
+
+1. **Log why it failed — do this first.** Today the disconnect reason only reaches the GoPro
+   screen, the pairing failure code is discarded (`onAuthenticationComplete` only checks
+   `isEncrypted()`), and the address tried is never shown. Log all three to serial and the GoPro
+   screen, ideally also to a small FFat file so a failure at the rink can be read afterwards. The
+   next failure then says which case below it is, instead of guessing.
+2. **Recover from a stale key.** When encryption fails because the key is missing, delete *only
+   that camera's* bond (`NimBLEDevice::deleteBond(addr)`) and pair fresh once. The camera may
+   still need to be in pairing mode for that attempt, but the device stops looping on a key that
+   cannot work. Make `forgetBonds()` per-camera the same way.
+3. **Reconnect at power-on** — item 3 above. Persist the peer address in NVS.
+4. **Reconnect only to your own camera.** The scan path connects to *the first GoPro it hears*
+   (FEA6 service or a "GoPro" name prefix). At a rink with other parents' GoPros that can be the
+   wrong camera, the pair fails, and it looks exactly like this symptom. Once bonded, match the
+   stored identity only; use the name match only when pairing a new camera.
+5. **Handle the camera's address changing.** `g_peerAddr` is whatever address the camera used last
+   time. If the camera uses a rotating private address, the direct connect after a camera reboot
+   or battery swap fails and falls back to a full scan (6 s + 8 s per attempt). Store and connect
+   by the bonded identity address so the fast path survives a reboot. **UNVERIFIED** whether the
+   HERO12 rotates its address — check with the logging from fix 1.
+6. **Retry faster after a drop.** `RECONNECT_INTERVAL_MS` is 20 s, so shots during that gap go
+   untagged. Back off instead: about 2 s, 5 s, then 20 s.
+7. **Check for a "pairing finished" message — UNVERIFIED.** Open GoPro may define a pairing-finish
+   message the client sends after first pairing so the camera keeps it as a trusted device. The
+   device does not send one. Confirm it exists in GoPro's spec, and whether it matters, before
+   building on it.
+
+**Regression checklist — run on the device after any change to `gopro.cpp` or `ble_core.cpp`.**
+There is no off-device test for this. Each step ends with a logged shot that must give a
+**camera-confirmed** tag (not just a buzz), with no camera-side reset and no re-pair:
+
+| # | Scenario |
+|---|---|
+| 1 | Device reboot (short-press power) |
+| 2 | Device powered off mid-session (double-press) and back on |
+| 3 | Camera powered off and on |
+| 4 | Camera battery pulled and swapped |
+| 5 | Camera auto-sleeps, then wakes |
+| 6 | Walk out of BLE range and back |
+| 7 | Phone's GoPro Quik app connected at the same time |
+| 8 | A second GoPro powered on nearby, in and out of pairing mode |
+| 9 | Device left off overnight, first connect of the next day (the "new game" case) |
 
 ---
 
