@@ -4,6 +4,15 @@
 
 #include <NimBLEDevice.h>
 
+// GOPRO_PROBE = 1: on every link-up, dump the camera's hardware info, all of
+// its statuses and all of its settings to serial, register for EVERY status
+// push and log each one as it arrives. An experiment build for finding out
+// what the camera reports - not for a game: it is chatty on serial and asks
+// the camera for far more than the app uses.
+#ifndef GOPRO_PROBE
+#define GOPRO_PROBE 0
+#endif
+
 namespace gopro {
 
 namespace {
@@ -42,7 +51,55 @@ constexpr uint8_t QUERY_REG_STATUS  = 0x53;   // QueryCmdId.REG_STATUS_VAL_UPDAT
 constexpr uint8_t QUERY_STATUS_PUSH = 0x93;   // QueryCmdId.STATUS_VAL_PUSH
 constexpr uint8_t STATUS_ENCODING   = 10;     // StatusId.ENCODING - "recording now"
 
-const uint8_t TLV_REG_ENCODING[] = { 0x02, QUERY_REG_STATUS, STATUS_ENCODING };
+// Camera health. IDs from StatusId in OpenGoPro's statuses.py, and verified on
+// a HERO11 Black (fw H22.01.02.32.70) on 2026-11-20 against the camera's own
+// screen: 70 read 77% beside an on-screen 78%, 35 read 9538 s beside "2h:38m".
+constexpr uint8_t STATUS_OVERHEATING = 6;     // 1 byte, 0/1
+constexpr uint8_t STATUS_STORAGE     = 33;    // PRIMARY_STORAGE: 0 OK, 1 full, 2 removed,
+                                              // 3 format error, 4 busy, 8 swapped
+constexpr uint8_t STATUS_VIDEO_LEFT  = 35;    // REMAINING_VIDEO_TIME: 4 bytes, seconds
+constexpr uint8_t STATUS_BATTERY     = 70;    // INTERNAL_BATTERY_PERCENTAGE: 1 byte
+constexpr uint8_t STATUS_COLD        = 85;    // 1 byte, 0/1
+
+// One registration for everything the app watches. The reply carries all six
+// current values (more than one packet - this is why the accumulator exists),
+// then the camera pushes each one as it changes.
+//
+// Deliberately NOT registered: 13, 14 and 54 (encoding duration, and SD space
+// left in kB). The probe showed the camera pushing those about once a second
+// while recording, which is traffic for nothing - 35 says the same thing in
+// the unit that matters.
+const uint8_t TLV_REG_STATUSES[] = {
+  0x07, QUERY_REG_STATUS,
+  STATUS_ENCODING, STATUS_BATTERY, STATUS_VIDEO_LEFT, STATUS_STORAGE,
+  STATUS_OVERHEATING, STATUS_COLD,
+};
+
+// 35 is registered but was never seen PUSHED during a five-minute recording on
+// the HERO11 (2026-11-20), so it is also asked for on a timer. Cheap: a
+// two-byte write and a nine-byte answer.
+constexpr uint8_t QUERY_GET_STATUS = 0x13;    // QueryCmdId.GET_STATUS_VAL
+const uint8_t TLV_GET_VIDEO_LEFT[] = { 0x02, QUERY_GET_STATUS, STATUS_VIDEO_LEFT };
+constexpr uint32_t VIDEO_LEFT_POLL_MS = 30000;
+
+// Alert thresholds. Two steps each: the first is "plan for it at the next
+// stoppage", the second is "it is about to stop". A level fires once on the way
+// down and re-arms only once the value is back above the re-arm point, so a
+// reading that wobbles across a threshold does not buzz on every wobble.
+constexpr int BATT_LOW = 20, BATT_CRIT = 10, BATT_REARM = 25;                  // %
+constexpr int32_t VID_LOW = 20 * 60, VID_CRIT = 5 * 60, VID_REARM = 25 * 60;   // s
+
+// Probe requests. A Get/Register query with NO ids means "all of them"
+// (OpenGoPro CmdId.GET_CAMERA_STATUSES = 0x13, GET_CAMERA_SETTINGS = 0x12,
+// REGISTER_ALL_STATUSES = 0x53, GET_HW_INFO = 0x3C on the command char).
+constexpr uint8_t QUERY_GET_SETTINGS = 0x12;
+constexpr uint8_t CMD_GET_HW_INFO    = 0x3C;
+#if GOPRO_PROBE
+const uint8_t TLV_GET_ALL_STATUS[]   = { 0x01, QUERY_GET_STATUS };
+const uint8_t TLV_GET_ALL_SETTINGS[] = { 0x01, QUERY_GET_SETTINGS };
+const uint8_t TLV_REG_ALL_STATUS[]   = { 0x01, QUERY_REG_STATUS };
+const uint8_t TLV_GET_HW_INFO[]      = { 0x01, CMD_GET_HW_INFO };
+#endif
 
 // Keep-alive is a write of setting 91 (LED) = 66. That is genuinely how Open
 // GoPro defines it - it is not a real LED change, it is the documented ping.
@@ -69,6 +126,31 @@ NimBLERemoteCharacteristic* g_chrQuery = nullptr;
 // link goes away, because a stale "RECORDING" is worse than admitting we do
 // not know.
 volatile Rec g_rec = REC_UNKNOWN;
+
+// Camera health, as last reported. -1 = the camera has not said, which the UI
+// must show as nothing rather than as a number. Same rule as g_rec: reset when
+// the link goes, because a stale "77%" is a lie by the next period.
+volatile int16_t g_batt     = -1;
+volatile int32_t g_videoS   = -1;
+volatile int16_t g_storage  = -1;
+volatile int8_t  g_hot      = -1;
+volatile int8_t  g_cold     = -1;
+uint32_t         g_lastVideoPoll = 0;
+
+void resetHealth() {
+  g_batt = -1;
+  g_videoS = -1;
+  g_storage = -1;
+  g_hot = -1;
+  g_cold = -1;
+}
+
+// Alert state, owned by service() on the UI task. NOT reset with the values:
+// a link that drops and comes back mid-game must not re-buzz a warning you
+// already felt. A level re-arms only when the condition genuinely clears.
+struct Alarm { uint8_t fired = 0; };
+Alarm g_alBatt, g_alVideo, g_alStorage, g_alHot, g_alCold;
+bool  g_healthEvt = false;
 
 // HiLight acknowledgement. Written from the NimBLE notify task, read from the
 // UI task - hence volatile. A tag is only ever counted here when the CAMERA
@@ -103,10 +185,16 @@ void setError(const char* msg) {
 
 class ClientCB : public NimBLEClientCallbacks {
   void onDisconnect(NimBLEClient*, int reason) override {
+    // Serial too, not just the GoPro screen: a failure at the rink has to be
+    // readable afterwards, and reason codes are what tell the cases apart.
+    // NimBLE reports HCI reasons as 0x200 + code (0x213 = remote user ended,
+    // 0x208 = supervision timeout, 0x23D = MIC failure / key mismatch).
+    Serial.printf("[gopro] disconnect reason=0x%X (state %u)\n", reason, (unsigned)g_state);
     g_chrCmd   = nullptr;
     g_chrSet   = nullptr;
     g_chrQuery = nullptr;
     g_rec      = REC_UNKNOWN;
+    resetHealth();
     if (g_hiAck == ACK_PENDING) {
       g_hiStatus = 0;             // silence, not a refusal - the UI says so
       g_hiAck = ACK_TIMEOUT;      // the answer is never coming now
@@ -126,6 +214,15 @@ class ClientCB : public NimBLEClientCallbacks {
     NimBLEDevice::injectConfirmPasskey(connInfo, true);
   }
   void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
+    // ota = the address on air right now; id = the identity address the bond
+    // is stored under. If they differ the camera uses a private address, and
+    // reconnecting by the ota address after a camera reboot will miss.
+    Serial.printf("[gopro] auth: enc=%d bonded=%d authn=%d keysize=%u ota=%s(t%u) id=%s(t%u) mtu=%u\n",
+                  connInfo.isEncrypted(), connInfo.isBonded(), connInfo.isAuthenticated(),
+                  connInfo.getSecKeySize(),
+                  connInfo.getAddress().toString().c_str(), connInfo.getAddress().getType(),
+                  connInfo.getIdAddress().toString().c_str(), connInfo.getIdAddress().getType(),
+                  connInfo.getMTU());
     if (!connInfo.isEncrypted()) {
       setError("not encrypted - cmds will be ignored");
     }
@@ -134,26 +231,108 @@ class ClientCB : public NimBLEClientCallbacks {
 
 ClientCB g_clientCB;
 
-void onNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
-  // Command responses are TLV: [len][cmd id][status]. Status 0 == success.
-  // This notification is the ONLY thing on the device that constitutes proof a
-  // command was acted on - writeValue() returning true does not.
-  if (len < 3) return;
+// --- Packet accumulator ------------------------------------------------------
+// Every response on Command Response and Query Response is a message split
+// into BLE packets. Framing, from OpenGoPro's Response.accumulate():
+//
+//   bit 7 set           continuation: drop byte 0, append the rest
+//   bits 6-5 == 00      general:      length = b0 & 0x1F,             1-byte header
+//   bits 6-5 == 01      extended 13:  length = ((b0 & 0x1F) << 8) | b1, 2-byte header
+//   bits 6-5 == 10      extended 16:  length = (b1 << 8) | b2,          3-byte header
+//
+// One accumulator per characteristic. Both callbacks run on the NimBLE host
+// task, so nothing here races.
+struct Accum {
+  uint8_t buf[1024];
+  size_t  have   = 0;
+  size_t  want   = 0;
+  bool    active = false;
+};
+Accum g_accCmd, g_accQuery;
 
-  if (data[1] == CMD_TAG_HILIGHT) {
-    if (data[2] == 0) {
+#if GOPRO_PROBE
+void hexdump(const char* tag, const uint8_t* d, size_t n) {
+  Serial.printf("[gp %lu] %s %u:", (unsigned long)millis(), tag, (unsigned)n);
+  for (size_t i = 0; i < n; i++) Serial.printf(" %02X", d[i]);
+  Serial.println();
+}
+#endif
+
+// Returns true when a whole message is in a.buf[0 .. a.want).
+bool accumulate(Accum& a, const uint8_t* d, size_t n) {
+  if (n < 1) return false;
+  size_t hdr;
+  if (d[0] & 0x80) {
+    if (!a.active) return false;     // continuation of something we never started
+    hdr = 1;
+  } else {
+    switch ((d[0] >> 5) & 0x03) {
+      case 0:  a.want = d[0] & 0x1F;                         hdr = 1; break;
+      case 1:  if (n < 2) return false;
+               a.want = ((size_t)(d[0] & 0x1F) << 8) | d[1]; hdr = 2; break;
+      case 2:  if (n < 3) return false;
+               a.want = ((size_t)d[1] << 8) | d[2];          hdr = 3; break;
+      default: a.active = false; return false;              // reserved
+    }
+    a.have = 0;
+    a.active = true;
+    if (a.want > sizeof(a.buf)) {
+      Serial.printf("[gopro] response too long (%u bytes), dropped\n", (unsigned)a.want);
+      a.active = false;
+      return false;
+    }
+  }
+  const size_t body = n - hdr;
+  const size_t room = a.want - a.have;
+  const size_t take = body < room ? body : room;
+  memcpy(a.buf + a.have, d + hdr, take);
+  a.have += take;
+  if (a.have < a.want) return false;
+  a.active = false;
+  return true;
+}
+
+// A complete command response: [cmd id][status][payload...]. Status 0 ==
+// success. This is the ONLY thing on the device that constitutes proof a
+// command was acted on - writeValue() returning true does not.
+void handleCommandResp(const uint8_t* m, size_t n) {
+#if GOPRO_PROBE
+  hexdump("CMD msg", m, n);
+  if (n >= 2 && m[0] == CMD_GET_HW_INFO && m[1] == 0) {
+    // Payload is a run of [len][value] fields. Print each as text and hex.
+    size_t i = 2;
+    int field = 0;
+    while (i < n) {
+      const uint8_t fl = m[i++];
+      if (i + fl > n) break;
+      Serial.printf("[gp] HW field %d (%u): \"", field++, fl);
+      for (uint8_t k = 0; k < fl; k++) {
+        const char c = (char)m[i + k];
+        Serial.print((c >= 32 && c < 127) ? c : '.');
+      }
+      Serial.print("\" ");
+      for (uint8_t k = 0; k < fl; k++) Serial.printf("%02X", m[i + k]);
+      Serial.println();
+      i += fl;
+    }
+  }
+#endif
+  if (n < 2) return;
+
+  if (m[0] == CMD_TAG_HILIGHT) {
+    if (m[1] == 0) {
       g_hiStatus = 0;
       g_hiAck = ACK_OK;
       g_hiOk++;
     } else {
-      g_hiStatus  = data[2];
+      g_hiStatus  = m[1];
       g_hiAck     = ACK_REJECTED;
       g_hiFailEvt = true;
     }
   }
 
-  if (data[2] != 0) {
-    snprintf(g_error, sizeof(g_error), "cmd 0x%02X status %u", data[1], data[2]);
+  if (m[1] != 0) {
+    snprintf(g_error, sizeof(g_error), "cmd 0x%02X status %u", m[0], m[1]);
   } else {
     // A command that worked also proves the link is fine, so an older error is
     // now stale. Nothing else clears it until the next connect, and a red line
@@ -162,37 +341,109 @@ void onNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
   }
 }
 
-// Query responses carry the camera's own status. Framing, from OpenGoPro's
-// tutorial_modules Response.accumulate() / QueryResponse.parse():
-//
-//   [header][query id][status][ id, len, value ]...
-//
-// The header's top bit marks a continuation packet and bits 6-5 select an
-// extended length format. We only ever register for one one-byte status, so
-// our replies always arrive as a single GENERAL packet - anything else belongs
-// to a request we did not make, and is dropped rather than mis-parsed.
-void onQueryNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
-  if (len < 3) return;
-  if (data[0] & 0x80) return;           // continuation of a longer response
-  if ((data[0] & 0x60) != 0x00) return; // extended length header
+// Store one status value. Integers are big-endian and come in 1, 4 and (for SD
+// space) 8 byte widths, so read up to 8. Runs on the NimBLE task; every target
+// is a single aligned word, so the UI task never sees a torn value.
+void applyStatus(uint8_t id, const uint8_t* v, uint8_t vlen) {
+  if (vlen == 0 || vlen > 8) return;
+  uint64_t x = 0;
+  for (uint8_t k = 0; k < vlen; k++) x = (x << 8) | v[k];
 
-  const uint8_t queryId = data[1];
-  const uint8_t status  = data[2];
-  if (queryId != QUERY_REG_STATUS && queryId != QUERY_STATUS_PUSH) return;
-  if (status != 0) return;
+  int32_t before = 0, after = 0;
+  switch (id) {
+    case STATUS_ENCODING:
+      g_rec = x ? REC_ACTIVE : REC_STOPPED;
+      return;
+    case STATUS_BATTERY:
+      before = g_batt;
+      g_batt = (x > 100) ? -1 : (int16_t)x;
+      after = g_batt;
+      break;
+    case STATUS_VIDEO_LEFT:
+      // All-ones is how this camera says "not applicable" (status 34 read
+      // 0xFFFFFFFF in the probe) - treat it as unknown, not as 136 years.
+      before = g_videoS;
+      g_videoS = (x >= 0x7FFFFFFF) ? -1 : (int32_t)x;
+      after = g_videoS;
+      break;
+    case STATUS_STORAGE:
+      before = g_storage; g_storage = (int16_t)(x & 0x7FFF); after = g_storage;
+      break;
+    case STATUS_OVERHEATING:
+      before = g_hot; g_hot = x ? 1 : 0; after = g_hot;
+      break;
+    case STATUS_COLD:
+      before = g_cold; g_cold = x ? 1 : 0; after = g_cold;
+      break;
+    default:
+      return;
+  }
+  // Changes only - the 30 s poll of 35 would otherwise fill the log.
+  if (before != after) Serial.printf("[gopro] status %u = %ld\n", id, (long)after);
+}
 
-  const uint8_t* p = data + 3;
-  size_t n = len - 3;
-  while (n >= 2) {
+// A complete query response: [query id][status][ id, len, value ]...
+// Status replies and pushes carry status ids; 0x12 replies carry setting ids.
+void handleQueryResp(const uint8_t* m, size_t n) {
+#if GOPRO_PROBE
+  hexdump("QRY msg", m, n);
+#endif
+  if (n < 2) return;
+  const uint8_t queryId = m[0];
+  const uint8_t status  = m[1];
+  const bool isStatus = (queryId == QUERY_REG_STATUS || queryId == QUERY_STATUS_PUSH ||
+                         queryId == QUERY_GET_STATUS);
+  const bool isSetting = (queryId == QUERY_GET_SETTINGS);
+  if (!isStatus && !isSetting) return;
+  if (status != 0) {
+    Serial.printf("[gopro] query 0x%02X status %u\n", queryId, status);
+    return;
+  }
+
+  const uint8_t* p = m + 2;
+  size_t left = n - 2;
+  while (left >= 2) {
     const uint8_t id = p[0];
     const uint8_t vlen = p[1];
-    if (n < (size_t)vlen + 2) break;
-    if (id == STATUS_ENCODING && vlen >= 1) {
-      g_rec = p[2] ? REC_ACTIVE : REC_STOPPED;
+    if (left < (size_t)vlen + 2) break;
+    const uint8_t* v = p + 2;
+    if (isStatus) applyStatus(id, v, vlen);
+#if GOPRO_PROBE
+    // Integers are big-endian. Print strings as text when they look like one.
+    uint32_t iv = 0;
+    for (uint8_t k = 0; k < vlen && k < 4; k++) iv = (iv << 8) | v[k];
+    bool text = vlen > 1;
+    for (uint8_t k = 0; k < vlen && text; k++) text = (v[k] >= 32 && v[k] < 127) || (v[k] == 0 && k == vlen - 1);
+    Serial.printf("[gp] %s 0x%02X %s %3u len %u = ", queryId == QUERY_STATUS_PUSH ? "PUSH" : "    ",
+                  queryId, isSetting ? "SET" : "ST ", id, vlen);
+    if (text) {
+      Serial.print('"');
+      for (uint8_t k = 0; k < vlen && v[k]; k++) Serial.print((char)v[k]);
+      Serial.println('"');
+    } else if (vlen <= 4) {
+      Serial.printf("%lu (0x%lX)\n", (unsigned long)iv, (unsigned long)iv);
+    } else {
+      for (uint8_t k = 0; k < vlen; k++) Serial.printf("%02X", v[k]);
+      Serial.println();
     }
+#endif
     p += vlen + 2;
-    n -= vlen + 2;
+    left -= vlen + 2;
   }
+}
+
+void onNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
+#if GOPRO_PROBE
+  hexdump("CMD pkt", data, len);
+#endif
+  if (accumulate(g_accCmd, data, len)) handleCommandResp(g_accCmd.buf, g_accCmd.want);
+}
+
+void onQueryNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
+#if GOPRO_PROBE
+  hexdump("QRY pkt", data, len);
+#endif
+  if (accumulate(g_accQuery, data, len)) handleQueryResp(g_accQuery.buf, g_accQuery.want);
 }
 
 // Defined below; declared here so secureAndDiscover() can use the one helper
@@ -207,6 +458,8 @@ bool write(NimBLERemoteCharacteristic* chr, const uint8_t* tlv, size_t len);
 // without scanning. Returns false to fall through to a full scan.
 bool reconnectDirect() {
   if (!g_havePeerAddr) return false;
+  Serial.printf("[gopro] direct connect to %s(t%u)\n",
+                g_peerAddr.toString().c_str(), g_peerAddr.getType());
   g_state = CONNECTING;
   if (!g_client) {
     g_client = NimBLEDevice::createClient();
@@ -222,6 +475,7 @@ bool reconnectDirect() {
 bool secureAndDiscover() {
   g_state = SECURING;
   if (!g_client->secureConnection()) {
+    Serial.printf("[gopro] secureConnection failed, lastError=%d\n", g_client->getLastError());
     setError("pairing failed - forget bonds and retry");
     g_client->disconnect();
     return false;
@@ -245,22 +499,45 @@ bool secureAndDiscover() {
     g_client->disconnect();
     return false;
   }
+  // A half-received message from a previous link must not prefix this one.
+  g_accCmd.active = false;
+  g_accQuery.active = false;
   if (resp)  resp->subscribe(true, onNotify);
   if (qresp) qresp->subscribe(true, onQueryNotify);
+  Serial.printf("[gopro] linked: peer=%s(t%u) name=\"%s\" cmd=%d set=%d query=%d resp=%d qresp=%d\n",
+                g_client->getPeerAddress().toString().c_str(), g_client->getPeerAddress().getType(),
+                g_peer, g_chrCmd != nullptr, g_chrSet != nullptr, g_chrQuery != nullptr,
+                resp != nullptr, qresp != nullptr);
 
   g_havePeerAddr = true;
   g_peerAddr = g_client->getPeerAddress();
   g_lastKeepAlive = millis();
   g_autoReconnect = true;
   g_rec = REC_UNKNOWN;   // until the camera answers, we do not know
+  resetHealth();
   g_hiAck = ACK_NONE;
+  g_lastVideoPoll = millis();   // the registration reply carries 35 already
   g_state = READY;
 
-  // Subscribe to the camera's recording state. Must come after g_state=READY
-  // because write() refuses anything else. The camera answers immediately with
-  // the current value and then pushes every change, so this one write is the
-  // whole mechanism - if it fails we simply stay UNKNOWN, which is honest.
-  write(g_chrQuery, TLV_REG_ENCODING, sizeof(TLV_REG_ENCODING));
+  // Subscribe to recording state and camera health. Must come after
+  // g_state=READY because write() refuses anything else. The camera answers
+  // immediately with the current values and then pushes every change, so this
+  // one write is the whole mechanism - if it fails we simply stay UNKNOWN,
+  // which is honest.
+  write(g_chrQuery, TLV_REG_STATUSES, sizeof(TLV_REG_STATUSES));
+#if GOPRO_PROBE
+  Serial.println("[gp] --- probe: hardware info ---");
+  write(g_chrCmd, TLV_GET_HW_INFO, sizeof(TLV_GET_HW_INFO));
+  vTaskDelay(pdMS_TO_TICKS(400));
+  Serial.println("[gp] --- probe: all statuses ---");
+  write(g_chrQuery, TLV_GET_ALL_STATUS, sizeof(TLV_GET_ALL_STATUS));
+  vTaskDelay(pdMS_TO_TICKS(800));
+  Serial.println("[gp] --- probe: all settings ---");
+  write(g_chrQuery, TLV_GET_ALL_SETTINGS, sizeof(TLV_GET_ALL_SETTINGS));
+  vTaskDelay(pdMS_TO_TICKS(800));
+  Serial.println("[gp] --- probe: register all statuses (pushes follow) ---");
+  write(g_chrQuery, TLV_REG_ALL_STATUS, sizeof(TLV_REG_ALL_STATUS));
+#endif
   return true;
 }
 
@@ -284,14 +561,20 @@ void connectTask(void*) {
   NimBLEScanResults results = scan->getResults(SCAN_SECONDS * 1000, false);
 
   const NimBLEAdvertisedDevice* target = nullptr;
+  Serial.printf("[gopro] scan: %d devices\n", results.getCount());
   for (int i = 0; i < results.getCount(); i++) {
     const NimBLEAdvertisedDevice* d = results.getDevice(i);
     // GoPro advertises the FEA6 control service. Fall back to the name, since
     // some models only put the service UUID in the scan response.
-    if (d->isAdvertisingService(SVC_CONTROL_QUERY) ||
-        d->getName().rfind("GoPro", 0) == 0) {
-      target = d;
-      break;
+    const bool svc  = d->isAdvertisingService(SVC_CONTROL_QUERY);
+    const bool name = d->getName().rfind("GoPro", 0) == 0;
+    if (svc || name) {
+      // Log every candidate, not just the one taken: at a rink, a second
+      // GoPro is how the wrong camera gets picked.
+      Serial.printf("[gopro]   candidate %s(t%u) \"%s\" rssi=%d fea6=%d%s\n",
+                    d->getAddress().toString().c_str(), d->getAddress().getType(),
+                    d->getName().c_str(), d->getRSSI(), svc, target ? "" : "  <- taken");
+      if (!target) target = d;
     }
   }
 
@@ -339,6 +622,42 @@ bool write(NimBLERemoteCharacteristic* chr, const uint8_t* tlv, size_t len) {
   return chr->writeValue(tlv, len, true);
 }
 
+// level: 0 fine, 1 low, 2 critical. Fires when the level rises past what has
+// already been felt; re-arms only on `clear`. An unknown value is level 0 and
+// NOT clear, so a reconnect neither buzzes nor forgets.
+bool stepAlarm(Alarm& a, uint8_t level, bool clear) {
+  if (clear) a.fired = 0;
+  if (level > a.fired) {
+    a.fired = level;
+    return true;
+  }
+  return false;
+}
+
+void serviceHealthAlerts() {
+  const int     b  = g_batt;
+  const int32_t vs = g_videoS;
+  const int     sd = g_storage;
+  const int     hot = g_hot, cold = g_cold;
+
+  bool fire = false;
+  fire |= stepAlarm(g_alBatt,
+                    b < 0 ? 0 : (b <= BATT_CRIT ? 2 : (b <= BATT_LOW ? 1 : 0)),
+                    b >= BATT_REARM);
+  fire |= stepAlarm(g_alVideo,
+                    vs < 0 ? 0 : (vs <= VID_CRIT ? 2 : (vs <= VID_LOW ? 1 : 0)),
+                    vs > VID_REARM);
+  fire |= stepAlarm(g_alStorage, sd > 0 ? 1 : 0, sd == 0);
+  fire |= stepAlarm(g_alHot,  hot  == 1 ? 1 : 0, hot  == 0);
+  fire |= stepAlarm(g_alCold, cold == 1 ? 1 : 0, cold == 0);
+
+  if (fire) {
+    g_healthEvt = true;
+    Serial.printf("[gopro] health alert: batt=%d video=%lds storage=%d hot=%d cold=%d\n",
+                  b, (long)vs, sd, hot, cold);
+  }
+}
+
 }  // namespace
 
 // --- Public API ------------------------------------------------------------
@@ -370,6 +689,7 @@ void end() {
     g_chrSet = nullptr;
     g_chrQuery = nullptr;
     g_rec = REC_UNKNOWN;
+    resetHealth();
     g_stackUp = false;
     g_state = OFF;
   }
@@ -388,6 +708,7 @@ void disconnect() {
   g_linkLost = false;
   if (g_client && g_client->isConnected()) g_client->disconnect();
   g_rec = REC_UNKNOWN;
+  resetHealth();
   g_state = g_stackUp ? IDLE : OFF;
 }
 
@@ -459,6 +780,41 @@ bool startRecording() { return write(g_chrCmd, TLV_SHUTTER_ON, sizeof(TLV_SHUTTE
 
 Rec recording() { return g_rec; }
 
+int     batteryPct()       { return g_batt; }
+int32_t videoSecondsLeft() { return g_videoS; }
+int     storageStatus()    { return g_storage; }
+bool    overheating()      { return g_hot == 1; }
+bool    tooCold()          { return g_cold == 1; }
+
+const char* healthProblem() {
+  const int sd = g_storage;
+  if (sd > 0) {
+    switch (sd) {
+      case 1:  return "CARD FULL";
+      case 2:  return "NO CARD";
+      case 3:  return "CARD ERROR";
+      case 4:  return "CARD BUSY";
+      case 8:  return "CARD SWAPPED";
+      default: return "CARD?";
+    }
+  }
+  if (g_hot == 1)  return "HOT";
+  if (g_cold == 1) return "COLD";
+  return "";
+}
+
+bool healthLow() {
+  const int b = g_batt;
+  const int32_t vs = g_videoS;
+  return (b >= 0 && b <= BATT_LOW) || (vs >= 0 && vs <= VID_LOW) || healthProblem()[0];
+}
+
+bool takeHealthAlertEvent() {
+  if (!g_healthEvt) return false;
+  g_healthEvt = false;
+  return true;
+}
+
 void service() {
   if (!g_stackUp || g_taskBusy) return;
 
@@ -470,9 +826,16 @@ void service() {
     g_hiFailEvt = true;
   }
 
+  serviceHealthAlerts();
+
   if (g_state == READY) {
-    if (millis() - g_lastKeepAlive < KEEPALIVE_INTERVAL_MS) return;
-    g_lastKeepAlive = millis();
+    const uint32_t now = millis();
+    if (now - g_lastVideoPoll >= VIDEO_LEFT_POLL_MS) {
+      g_lastVideoPoll = now;
+      write(g_chrQuery, TLV_GET_VIDEO_LEFT, sizeof(TLV_GET_VIDEO_LEFT));
+    }
+    if (now - g_lastKeepAlive < KEEPALIVE_INTERVAL_MS) return;
+    g_lastKeepAlive = now;
     write(g_chrSet, TLV_KEEPALIVE, sizeof(TLV_KEEPALIVE));
     return;
   }

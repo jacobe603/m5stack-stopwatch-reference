@@ -381,7 +381,17 @@ void drawMain() {
   ui::bigNumber(clock, 68, g_running ? ui::COL_DIM : ui::COL_WARN, 1);
   if (!g_running) ui::text("PAUSED", 104, ui::COL_WARN, &fonts::Font2, 1);
 
-  // GoPro link state. Only shown once a link has existed, so a session with no
+  // HOME is always the big number, in the same place, whichever mode is live.
+  // A layout that moved when you flipped the device would make a glance
+  // ambiguous exactly when you need it to be instant.
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%u", (unsigned)shotsOf(TEAM_HOME));
+  ui::bigNumber(buf, 196, ui::COL_TEXT, 3);
+
+  // GoPro link state. Drawn AFTER the big number, deliberately: the number's
+  // text box is ~144 px tall and fills its background, so anything drawn
+  // first in the band above it is erased (a screenshot caught it eating the
+  // middle of this line). Only shown once a link has existed, so a session with no
   // camera stays uncluttered. Amber "GP.." means auto-reconnect is retrying -
   // tags are being lost right now, which is worth seeing. So is amber
   // "GP NOT REC": the link is fine but the camera is not rolling, so every
@@ -391,22 +401,32 @@ void drawMain() {
     if (linked || gopro::autoReconnectEnabled()) {
       const char* label = "GP..";
       uint16_t    col   = ui::COL_WARN;
+      char line[48];
       if (linked) {
         label = "GP";
         col   = ui::COL_SAVE;
         if (gopro::recording() == gopro::REC_ACTIVE)  label = "GP REC";
         if (gopro::recording() == gopro::REC_STOPPED) { label = "GP NOT REC"; col = ui::COL_WARN; }
+        // Camera battery and recording time left: the "will it last the
+        // game?" check before puck drop. Amber once either is low or the card
+        // or temperature has a problem - the alert buzz says SOMETHING got
+        // worse, this line says what.
+        int n = snprintf(line, sizeof(line), "%s", label);
+        const int b = gopro::batteryPct();
+        const int32_t vs = gopro::videoSecondsLeft();
+        if (b >= 0 && n < (int)sizeof(line)) n += snprintf(line + n, sizeof(line) - n, "  %d%%", b);
+        if (vs >= 0 && n < (int)sizeof(line)) {
+          n += snprintf(line + n, sizeof(line) - n, "  %ldh%02ld",
+                        (long)(vs / 3600), (long)((vs / 60) % 60));
+        }
+        const char* prob = gopro::healthProblem();
+        if (prob[0] && n < (int)sizeof(line)) snprintf(line + n, sizeof(line) - n, "  %s", prob);
+        if (gopro::healthLow()) col = ui::COL_WARN;
+        label = line;
       }
-      ui::text(label, 132, col, &fonts::Font2, 1);
+      ui::text(label, 120, col, &fonts::Font2, 1);
     }
   }
-
-  // HOME is always the big number, in the same place, whichever mode is live.
-  // A layout that moved when you flipped the device would make a glance
-  // ambiguous exactly when you need it to be instant.
-  char buf[16];
-  snprintf(buf, sizeof(buf), "%u", (unsigned)shotsOf(TEAM_HOME));
-  ui::bigNumber(buf, 196, ui::COL_TEXT, 3);
 
   char sv[16], ga[16];
   snprintf(sv, sizeof(sv), "SV %u", (unsigned)g_st.saves[TEAM_HOME]);
@@ -548,8 +568,14 @@ void onLoop() {
   // screen itself. Without this it would only refresh on the clock tick - and
   // a PAUSED session has no clock tick at all, so "GP NOT REC" between periods
   // is exactly when it would go stale.
-  static uint8_t s_lastGp = 0xFF;
-  const uint8_t gp = (uint8_t)((gopro::isReady() ? 4 : 0) | gopro::recording());
+  // Camera health is part of the same line, so it goes into the same
+  // fingerprint: battery, whole minutes left, and whether anything is wrong.
+  static uint32_t s_lastGp = 0xFFFFFFFF;
+  const int32_t vs = gopro::videoSecondsLeft();
+  const uint32_t gp = (uint32_t)((gopro::isReady() ? 4 : 0) | gopro::recording())
+                    | ((uint32_t)(gopro::batteryPct() + 1) << 3)
+                    | ((uint32_t)(vs < 0 ? 0 : vs / 60 + 1) << 10)
+                    | (gopro::healthProblem()[0] ? 0x80000000u : 0);
   if (gp != s_lastGp) { s_lastGp = gp; g_dirty = true; }
 
   if (g_dirty) {

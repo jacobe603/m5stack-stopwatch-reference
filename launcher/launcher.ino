@@ -325,6 +325,10 @@ void loop() {
   // care about BLE plumbing.
   gopro::service();
   if (gopro::takeLinkLostEvent()) ui::buzz(ui::BUZZ_ALERT);
+  // Camera battery, recording time, card or temperature just got worse. Felt
+  // in any app, because the person counting shots is not reading the GoPro
+  // screen; the shot counter's GP line says which one it was.
+  if (gopro::takeHealthAlertEvent()) ui::buzz(ui::BUZZ_ALERT);
 
   if (g_pendingApp) {
     const App* want = g_pendingApp;

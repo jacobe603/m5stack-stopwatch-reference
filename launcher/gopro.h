@@ -98,6 +98,31 @@ enum Rec : uint8_t {
 };
 Rec recording();
 
+// --- Camera health: will it last the game? ---------------------------------
+// Same contract as recording(): the camera's own report, pushed on change,
+// and "unknown" (-1 / false / "") until it has said something or after the
+// link drops. Verified on a HERO11 Black - see ble.md, "Camera health".
+int     batteryPct();         // 0-100, -1 unknown
+int32_t videoSecondsLeft();   // recording time left at current settings, -1 unknown
+int     storageStatus();      // 0 OK, 1 full, 2 removed, 3 format error, 4 busy,
+                              // 8 swapped; -1 unknown
+bool    overheating();
+bool    tooCold();
+
+// "" when nothing is wrong with the card or temperature; otherwise a short
+// label for the screen ("CARD FULL", "NO CARD", "HOT", "COLD", ...).
+const char* healthProblem();
+
+// True when anything is at or past its LOW threshold (battery <= 20%, video
+// <= 20 min) or healthProblem() is non-empty. For colouring a status line.
+bool healthLow();
+
+// One-shot, same contract as takeLinkLostEvent(): true once each time a
+// health condition gets WORSE - battery 20% then 10%, video 20 min then 5 min,
+// a card problem, overheating, too cold. A condition that has buzzed stays
+// quiet until it clears, including across a reconnect.
+bool takeHealthAlertEvent();
+
 // Call from the LAUNCHER loop, every iteration, regardless of which app is
 // active. Sends the keep-alive the camera needs to hold the link open, and
 // drives automatic reconnection.

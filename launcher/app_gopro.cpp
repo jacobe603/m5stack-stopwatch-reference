@@ -42,7 +42,7 @@
 // anything yet it says so, rather than showing a red REC it cannot vouch for.
 //
 // To pair, the camera must be in pairing mode:
-//   HERO12: Preferences -> Connections -> Connect Device -> Quik App
+//   HERO11: Preferences -> Connections -> Connect Device -> Quik App
 // The camera only accepts new pairings while that screen is up.
 
 #include "apps.h"
@@ -137,6 +137,24 @@ void draw() {
     ui::text(gopro::peerName(), 158, ui::COL_DIM, &fonts::Font2, 1);
   }
 
+  // Camera health, spelled out - this is the screen you look at before the
+  // game, so it can afford words the shot counter's GP line cannot.
+  if (st == gopro::READY) {
+    char h[48];
+    int n = 0;
+    const int b = gopro::batteryPct();
+    const int32_t vs = gopro::videoSecondsLeft();
+    if (b >= 0) n += snprintf(h + n, sizeof(h) - n, "BATT %d%%", b);
+    else        n += snprintf(h + n, sizeof(h) - n, "BATT --");
+    if (vs >= 0) {
+      n += snprintf(h + n, sizeof(h) - n, "   %ldh%02ldm LEFT",
+                    (long)(vs / 3600), (long)((vs / 60) % 60));
+    } else {
+      n += snprintf(h + n, sizeof(h) - n, "   --h--m LEFT");
+    }
+    ui::text(h, 182, gopro::healthLow() ? ui::COL_WARN : ui::COL_DIM, &fonts::Font2, 1);
+  }
+
   if (st == gopro::READY) {
     // Recording state is the thing you most need to confirm at a glance - so
     // it must be the camera's answer or an admission that we have none. Font4
@@ -183,6 +201,8 @@ void draw() {
     ui::text(g_toast, 342, ui::COL_ACCENT, &fonts::Font4, 1);
   } else if (gopro::lastError()[0]) {
     ui::text(gopro::lastError(), 342, ui::COL_GOAL, &fonts::Font2, 1);
+  } else if (gopro::healthProblem()[0]) {
+    ui::text(gopro::healthProblem(), 342, ui::COL_WARN, &fonts::Font4, 1);
   }
 
   if (st == gopro::READY) {

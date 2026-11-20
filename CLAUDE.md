@@ -360,7 +360,7 @@ auxiliary GPIO are deliberately out of scope for now.
 | RTC (RX8130CE) | `wireless.md` | Yes | Yes |
 | IMU (BMI270) | this file | Yes | **Yes** — shot counter team switch |
 | Wi-Fi | `wireless.md` | Radio confirmed; app untested | Yes |
-| BLE central (GoPro) | `ble.md` | **Yes — HERO12 verified end to end** | Yes (HiLight on every shot) |
+| BLE central (GoPro) | `ble.md` | **Yes — HERO11 verified end to end** | Yes (HiLight on every shot) |
 | BLE peripheral (HID keyboard) | `ble.md` | **Yes — Windows 11 verified** | Removed from the hockey build |
 | BLE peripheral (Claude buddy) | tag `full-launcher-with-buddy-hid` | **Yes — desktop + CLI, allow and deny** | Removed from the hockey build |
 | FFat storage (9.9 MB) | `shot-counter.md` | **Yes — session CSVs written and downloaded** | Yes (session logs) |

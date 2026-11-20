@@ -22,7 +22,7 @@ the launcher is 43% of the 3 MB app partition with Wi-Fi and BLE both linked in.
 
 ## GoPro — the reason this exists
 
-> **VERIFIED ON HARDWARE 2026-08-15** against a HERO12 Black. Record start/stop both worked, and
+> **VERIFIED ON HARDWARE 2026-08-15** against a HERO11 Black. Record start/stop both worked, and
 > pressing HiLight made the camera display "HiLight" on its own screen mid-recording. That
 > on-camera indicator is the camera acknowledging the command, which is the proof that matters —
 > the unencrypted failure mode produces no camera-side reaction at all.
@@ -60,7 +60,7 @@ is right, the link is wrong.
 
 The camera only accepts a **new** pairing while its pairing screen is open:
 
-> **HERO12:** Preferences -> Connections -> Connect Device -> GoPro Quik App
+> **HERO11:** Preferences -> Connections -> Connect Device -> GoPro Quik App
 
 Once bonded, NimBLE stores the bond in NVS and reconnects without the camera being in pairing mode
 again. If pairing gets into a bad state, `forgetBonds()` (hold `BtnB` in the GoPro app) clears the
@@ -187,16 +187,57 @@ framing (OpenGoPro's `Response.accumulate()`) is:
 | 0 | `01` | Extended 13-bit: length is `((b0 & 0x1F) << 8) | b1` |
 | 0 | `10` | Extended 16-bit: length is `(b1 << 8) | b2` |
 
-`gopro.cpp` registers for exactly one one-byte status, so its replies always fit a single General
-packet. It therefore **drops** anything with the continuation bit or an extended header rather than
-mis-parsing it - if you register for more statuses, or for a string-valued one, you have to
-implement the accumulator properly first.
+`gopro.cpp` implements this accumulator (`accumulate()`, one per response characteristic) since
+2026-11-20. Verified on the HERO11: a get-all-settings reply (269 bytes) and a register-all-statuses
+reply (363 bytes) each arrived as **one General-13 header packet followed by 14-17 continuation
+packets of 20 bytes**, and both reassembled correctly. The continuation counter in the low nibble
+(`80`, `81`, ... `8F`, then wrapping back to `80`) is ignored, as it is in OpenGoPro. Note the
+camera kept to 20-byte packets even with an MTU of 256 negotiated.
 
 A failed registration is not an error condition: `gopro::recording()` simply stays `REC_UNKNOWN`,
 and the UI says so instead of inventing a state.
 
-Planned: registering battery, remaining video time and SD status as well — see
-`shot-counter.md`, "GoPro improvements — planned", including why the accumulator has to come first.
+### Camera health — verified 2026-11-20
+
+Registered together with ENCODING in one write, `07 53 0A 46 23 21 06 55`. IDs from `StatusId` in
+OpenGoPro's `statuses.py`; values read on a **HERO11 Black, firmware H22.01.02.32.70**, beside the
+camera's own screen:
+
+| ID | Status | Width | Read | Camera showed |
+|---|---|---|---|---|
+| 70 | `INTERNAL_BATTERY_PERCENTAGE` | 1 | 77 | 78% a minute earlier |
+| 35 | `REMAINING_VIDEO_TIME` (s) | 4 | 9538 | "2h:38m" |
+| 33 | `PRIMARY_STORAGE` (0 OK, 1 full, 2 removed, 3 format error, 4 busy, 8 swapped) | 1 | 0 | — |
+| 6 / 85 | `OVERHEATING` / `COLD` | 1 | 0 / 0 | — |
+| 58 | `ACTIVE_HILIGHTS` (in the current file) | 1 | 1, 2 ... 6 | — |
+| 54 / 117 | SD remaining / SD capacity, **kB** | **8** | 86.7 GB / 125 GB | — |
+
+What the camera **pushes** (from a probe that registered every status, then recorded and tagged):
+
+- **70** only when it changes - about 1% per 3 minutes while recording.
+- **35 was never pushed** during a 5-minute recording, so `gopro.cpp` also asks for it every 30 s
+  (`02 13 23`). Registering it still delivers the first value at connect.
+- **10 (ENCODING)** and **8 (BUSY)** immediately on start and stop.
+- **13, 14 and 54 once a second while recording.** Not registered by the app for that reason.
+- **58 on every HiLight, in the same second as the command ack**, and it **resets to 0 when the
+  recording stops**: it counts tags in the current video file, not in the session. An independent
+  confirmation of each tag, kept in reserve for the tag-result column (`shot-counter.md`, item 2).
+- Some values are 8 bytes wide (54, 117), and "not applicable" is all-ones (34 read `0xFFFFFFFF`).
+  Parse integers as big-endian up to 8 bytes.
+
+Get-all requests, useful for the next probe: a Get or Register query with **no ids** means "all of
+them" - `01 13` (all statuses), `01 12` (all settings), `01 53` (register all), and `01 3C` on the
+*Command* characteristic for hardware info (model 58 = HERO11 Black, firmware, serial, AP SSID).
+`#define GOPRO_PROBE 1` in `gopro.cpp` sends all four at link-up and hex-dumps the replies; at that
+volume the USB serial drops characters, so read values id by id rather than trusting every line.
+
+### Address and bond
+
+The HERO11 uses a **static random address** (`da:8d:...`, type 1, top two bits set): the on-air and
+identity addresses were identical, and it came back the same after a device reboot and a full scan.
+It does not rotate, so a direct reconnect by address survives a camera reboot. The bond from earlier
+sessions still encrypted (`enc=1 bonded=1 keysize=16`) with the camera **not** in pairing mode.
+`gopro.cpp` logs all of this, plus the disconnect reason, to serial on every connect.
 
 ### Keep-alive
 
@@ -320,7 +361,7 @@ cheaper.
 
 | Device | Role for StopWatch | Effort | Payoff |
 |---|---|---|---|
-| **GoPro HERO12** | central -> camera | **done** | **High — HiLight tagging is the whole point** |
+| **GoPro HERO11** | central -> camera | **done** | **High — HiLight tagging is the whole point** |
 | **Windows 11** | peripheral (BLE HID) | **done** | Medium — lock screen and in-session macro, **not** post-reboot sign-in |
 | Android | peripheral (HID or GATT) | Low / High | Low / Medium |
 | Garmin Fenix 7 | peripheral (GATT) + Connect IQ app | High | Low |
@@ -413,7 +454,7 @@ a session without a camera stays uncluttered.
 
 ### Verified
 
-Pairing, bonding, record start/stop, HiLight and keep-alive all confirmed on a HERO12 Black. The
+Pairing, bonding, record start/stop, HiLight and keep-alive all confirmed on a HERO11 Black. The
 camera shows "HiLight" on screen for each tag, so the operator gets independent confirmation from
 the camera as well as the haptic from the StopWatch.
 

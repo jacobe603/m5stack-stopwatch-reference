@@ -222,7 +222,7 @@ wall-clock, so pauses between drills or between periods do not inflate the shot 
 | 0 | `validate/` — hardware facts confirmed, all 9 open questions closed | **done, verified on device** |
 | 1 | `launcher/` app shell + shot counter MVP — save/goal/remove, haptics, big-number display, NVS on every event | **built, on device, lightly tested** |
 | 1b | Supporting apps — stopwatch, Wi-Fi/NTP time sync, brightness settings | **built, untested** |
-| 1c | GoPro BLE HiLight — every shot tags the moment in the recording | **done, verified on a HERO12** |
+| 1c | GoPro BLE HiLight — every shot tags the moment in the recording | **done, verified on a HERO11** |
 | 1d | Launcher grew a BLE keyboard and a Claude buddy | **removed 2026-11-17** for the hockey build; tag `full-launcher-with-buddy-hid` |
 | 2 | Team modes — separate counters selected by screen orientation | **built; flip-switch and haptics untested on ice** |
 | 2b | Time of possession — the same flip splits playing time between the teams | **built, verified against a real session log** |
@@ -232,7 +232,7 @@ wall-clock, so pauses between drills or between periods do not inflate the shot 
 | 5 | Export — Wi-Fi serving CSV, file index on port 80 | **done, verified: joins the LAN in `config.h` as a station** |
 | 5b | SoftAP export, for a rink with no usable Wi-Fi | not started |
 | 6 | Power tuning — measured runtime, dim/blank policy, verify a 90-minute session | not started |
-| 7 | GoPro hardening — camera battery + card space, tag-or-alert, auto-connect at boot, reconnect robustness + regression checklist. See "GoPro improvements — planned" | not started; **battery + card first** |
+| 7 | GoPro hardening — camera battery + card space, tag-or-alert, auto-connect at boot, reconnect robustness + regression checklist. See "GoPro improvements — planned" | **item 1 (battery, time left, card, temperature) built 2026-11-20**; 7.1 logging to serial done; rest not started |
 
 The counter is worth using for a real practice before any of the rest. The things most likely to be
 wrong are the haptic vocabulary and whether the number is readable at a glance — only ice time will
@@ -302,30 +302,30 @@ possession instead of orientation.
 Written up 2026-11-17, not built. Ordered by the owner's priority, not by size. The theme: today
 every shot is tagged *if nothing went wrong*, and several failure modes are silent.
 
-### 1. Camera battery and card space on the shot counter — HIGH PRIORITY
+### 1. Camera battery and card space on the shot counter — BUILT 2026-11-20
 
 The "will it last the game?" check before puck drop, and a warning before it runs out mid-period.
-Show both next to the existing `GP` status label, and buzz an alert when either crosses a low
-threshold during a session.
 
-How: the same status subscription that already reports recording state (`REG_STATUS_VAL_UPDATE`
-on the Query characteristic — see `ble.md`, "Is the camera recording?"). Register more status IDs
-and the camera pushes changes on its own, with no polling. Candidate IDs, **UNVERIFIED** — confirm
-against OpenGoPro's `statuses.py` before use, the same way `ENCODING = 10` was:
+**Built:**
+- The packet accumulator went in first. Status IDs 70, 35 and 33 (plus 6 and 85, overheating and
+  cold) are **verified on the HERO11**; see `ble.md`, "Camera health".
+- The shot counter's `GP` line reads e.g. `GP REC  73%  2h38`, with a card or temperature problem
+  appended (`CARD FULL`, `HOT`, `COLD`). It turns amber when anything is low.
+- The GoPro screen spells out `BATT 73%   2h38m LEFT`.
+- `BUZZ_ALERT` fires from the launcher, so in any app, when:
+  - battery reaches **20%**, then **10%**
+  - video time reaches **20 min**, then **5 min**
+  - any card problem, overheating, or too cold
 
-| Status | ID (unverified) | Value |
-|---|---|---|
-| Internal battery percentage | `70` | 1 byte, 0-100 |
-| Remaining video time | `35` | 4 bytes, seconds at current settings |
-| SD card status | `33` | 1 byte, 0 = OK (other values: full, missing, error) |
+  Each level buzzes once. It re-arms only when the condition clears (battery back to 25%, time back
+  to 25 min), not on a reconnect.
 
 Remaining *video time* beats remaining space: it is in the unit you actually care about.
 
-**Prerequisite trap:** `gopro.cpp` currently registers exactly one one-byte status and therefore
-drops any extended or continuation packet. Registering several statuses, one of them 4 bytes
-wide, means implementing the real packet accumulator (`ble.md`, "The packet header is not a
-length byte") and parsing a reply that carries several `[id][len][value]` entries. Do that first,
-or the new values will be silently dropped and the screen will show nothing.
+**Verified on device:** values on both screens match the camera. The `GP` line was screenshot-checked
+in its worst case, paused with the longest label. **Not yet felt:** the alert buzzes themselves.
+Nothing has crossed a threshold. The thresholds are a first guess for a game and are constants
+at the top of `gopro.cpp`.
 
 ### 2. A shot that cannot be tagged must not be silent
 
@@ -396,6 +396,9 @@ ways to get there:
    `isEncrypted()`), and the address tried is never shown. Log all three to serial and the GoPro
    screen, ideally also to a small FFat file so a failure at the rink can be read afterwards. The
    next failure then says which case below it is, instead of guessing.
+   **Serial part done 2026-11-20:** `[gopro]` lines log the disconnect reason, the
+   `secureConnection()` error, the auth result (encrypted / bonded / key size, on-air and identity
+   address), and every GoPro heard in a scan. Still to do: the FFat file, and the GoPro screen.
 2. **Recover from a stale key.** When encryption fails because the key is missing, delete *only
    that camera's* bond (`NimBLEDevice::deleteBond(addr)`) and pair fresh once. The camera may
    still need to be in pairing mode for that attempt, but the device stops looping on a key that
@@ -408,8 +411,10 @@ ways to get there:
 5. **Handle the camera's address changing.** `g_peerAddr` is whatever address the camera used last
    time. If the camera uses a rotating private address, the direct connect after a camera reboot
    or battery swap fails and falls back to a full scan (6 s + 8 s per attempt). Store and connect
-   by the bonded identity address so the fast path survives a reboot. **UNVERIFIED** whether the
-   HERO12 rotates its address — check with the logging from fix 1.
+   by the bonded identity address so the fast path survives a reboot.
+   **Answered for the HERO11, 2026-11-20: it does not rotate.** It uses a static random address
+   (on-air == identity, the same after a device reboot and a fresh scan). Low priority unless a
+   different camera model is added.
 6. **Retry faster after a drop.** `RECONNECT_INTERVAL_MS` is 20 s, so shots during that gap go
    untagged. Back off instead: about 2 s, 5 s, then 20 s.
 7. **Check for a "pairing finished" message — UNVERIFIED.** Open GoPro may define a pairing-finish

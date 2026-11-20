@@ -292,14 +292,14 @@ Fix: `setSecurityAuth(true, false, true)` before connecting, `secureConnection()
 connect paths (direct-by-address and scan) funnel through one `secureAndDiscover()` so the step
 cannot be skipped on one of them.
 
-### Verified 2026-09-11 on a HERO12 Black
+### Verified 2026-09-11 on a HERO11 Black
 
 The ENCODING status readback works: starting and stopping the camera on its own body moved the
 device's display between `REC` and `IDLE` without being asked. The registration reply carries the
 current value, so entering the app while already recording shows `REC` immediately rather than
 waiting for the next change.
 
-### Verified 2026-08-15 on a HERO12 Black
+### Verified 2026-08-15 on a HERO11 Black
 
 Record start and stop both worked, and HiLight made the camera display "HiLight" on its own screen
 mid-recording. Pairing, bonding, keep-alive and reconnect all confirmed.
@@ -616,3 +616,51 @@ Two separate fixes, and both were needed:
 admit you do not have it. And when being wrong is asymmetric — a missed start costs one button
 press, a spurious stop costs a period of video — do not defend the dangerous direction with a
 condition. Remove it from the program.
+
+---
+
+## 2026-11-20 — asking the camera everything, and a number that erases its neighbours
+
+### Ask for everything once before choosing what to subscribe to
+
+The camera health statuses were planned from a list of candidate IDs. Instead of registering the
+three candidates and hoping, a throwaway probe build asked for **all** of them: a Get or Register
+query with no ids returns every value the camera has (`01 13`, `01 12`, `01 53`, and `01 3C` for
+hardware info). Ten minutes of recording and tagging with that build answered questions the plan
+had not thought to ask:
+
+- **35 (video time left) is never pushed**, so subscribing alone would have shown a value frozen
+  at connect time for the whole game. It is polled now.
+- **13, 14 and 54 are pushed once a second while recording.** Registering everything, the obvious
+  lazy design, would have meant constant traffic all game.
+- **58 counts HiLights and resets when recording stops.** It is a second, independent confirmation
+  of every tag, which was not on anyone's list.
+- **The camera was a HERO11, not the HERO12 the docs had claimed for three months.** The hardware
+  info reply said so.
+
+**Rule:** before designing around a protocol's push behaviour, dump the whole surface once on real
+hardware and watch it while doing the real task. The spec says what exists, not what gets pushed
+or when.
+
+### USB serial drops characters when the BLE task prints a lot
+
+The probe printed every packet and every parsed value from the NimBLE callback. At hundreds of
+lines a second the HWCDC transmit buffer overflowed and **characters went missing mid-line**
+(`[g   0x13 ST   10`). The BLE data itself was intact: the parsed ids still ran in order. But a
+watch filter keyed on exact text missed two of six HiLight pushes, and the count looked like it
+had jumped from 2 to 5.
+
+**Rule:** when serial output is heavy, cross-check counts against a second source (here the command
+acks) before believing a gap. Log only what you will read: the production build logs changes only.
+
+### A big number's text box erases whatever was drawn before it
+
+`ui::bigNumber()` at size 3 draws with a background colour, so it fills a box about 144 px tall,
+much taller than the digits look. The `GP` line sat inside that box above the digit and was drawn
+**first**, so every redraw wiped its middle. The short old label `GP NOT REC` had been losing its
+middle the same way whenever a count was two digits wide, and nobody noticed. A screenshot
+showed `GP N ... 2h38` the first time the line got longer.
+
+**Rule:** a filled-background text call owns its whole box, not just its glyphs. Draw neighbours
+after it, or keep them outside the box, and screenshot the worst case (longest label, widest
+number, paused).
