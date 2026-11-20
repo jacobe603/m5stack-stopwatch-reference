@@ -41,6 +41,7 @@ $env:PATH = "C:\Program Files\Arduino CLI;$env:PATH"
 | Flash an existing build | `arduino-cli upload --fqbn m5stack:esp32:m5stack_stopwatch -p COM7 launcher` |
 | Find the port | `arduino-cli board list` — this machine is **COM7** (`VID_303A&PID_1001`); it was COM5 until 2026-11-17, so if COM7 fails, re-check |
 | Read serial | `python tools/capture.py --port COM7 --seconds 20` |
+| Pull session CSVs over USB | `python tools/pulllogs.py --port COM7 --latest` (no Wi-Fi needed; no option = list) |
 | Hardware validation sketch | same two commands with `validate` in place of `launcher` |
 
 **Always pass `--build-path .build`** (gitignored). Measured on this machine, 2026-08-16: a cold
@@ -117,8 +118,11 @@ each failed intermittently when violated.
 **Persistence is NVS via `Preferences`,** in three namespaces:
 - `sys`: brightness, and `scadv` (the advanced shot counter toggle)
 - `shotcnt`: a versioned `Persist` struct plus the active log path
-- `gopro`: the saved camera's address and name. The device reconnects to it at power-on, and
-  `forgetBonds()` clears it. The shot counter writes on
+- `gopro`: the saved camera's address and name, and `paused` (an explicit disconnect, kept across
+  reboots because reconnecting wakes the camera). The device reconnects at power-on unless paused.
+  `forgetBonds()` clears the namespace.
+
+The shot counter writes on
 **every single event** — the power button is PMIC-wired, so there is no shutdown callback to save
 from. Changing `Persist` means bumping `PERSIST_VERSION`, which **discards any in-progress session**
 on the next boot; warn before flashing such a build.
@@ -346,6 +350,7 @@ for the battery-runtime figures, which are still arithmetic rather than metered.
 | `validate/` | Hardware validation sketch — run this first on a new device |
 | `tools/capture.py` | Bounded serial capture that does not trip download mode |
 | `tools/screenshot.py` | Framebuffer → PNG over USB serial; works on any screen, in any app |
+| `tools/pulllogs.py` | Session CSVs over USB serial (`LOGLIST` / `LOGCAT`); works in any app, no Wi-Fi |
 | `docs/StopWatch-C152-datasheet.pdf` | Official product datasheet, rev 2026-08-11 |
 
 ## Built-in peripheral coverage

@@ -34,16 +34,28 @@ void begin();          // start the BLE stack
 void end();            // disconnect and stop the stack (frees the radio)
 
 void connect();        // async: scan, connect, bond, discover
-void disconnect();     // stops until next power-on; the saved camera is kept
+void disconnect();     // stops until the next connect(), INCLUDING across a
+                       // reboot (reconnecting would wake the camera); the
+                       // saved camera is kept
 void forgetBonds();    // clears stored pairings AND the saved camera; needed to
                        // pair a different camera
 
 // Call once from setup(). If a camera was saved by an earlier link, brings the
 // stack up and starts reconnecting to it in the background straight away -
-// whichever app is open. Returns false (and does nothing) if none is saved.
+// whichever app is open. Returns false (and does nothing) if none is saved,
+// or if the last thing done was an explicit disconnect().
+//
+// NOTE reconnecting WAKES the camera: a powered-off HERO11 still listens on
+// BLE and a connect turns it on. Good at the rink, which is why it is on by
+// default; disconnect() is the way to leave the camera off.
 // Once a camera is saved, connect attempts accept only that camera.
 bool startIfPaired();
 bool hasSavedCamera();
+
+// True after the saved camera refused to encrypt with us - it lost its key,
+// or the keys disagree. The fix is on the CAMERA: put it in pairing mode, and
+// the background reconnect pairs fresh within one retry. Cleared on success.
+bool needsPairing();
 
 State       state();
 const char* stateText();
@@ -63,7 +75,9 @@ bool        isReady();
 // stack. It is NOT evidence the camera did anything - an unencrypted link
 // accepts writes and ignores them, which is the trap documented at the top of
 // this file. For HiLight, wait for hilightAck() below.
-bool hilight();             // tag the current moment - the one that matters here
+// Tag the current moment - the one that matters here. Pass tagId to have THIS
+// tag's answer reported by takeTagResult(); it receives a fresh id (never 0).
+bool hilight(uint32_t* tagId = nullptr);
 bool startRecording();      // Set Shutter ON. Never OFF - see above.
 bool sleep();               // put the camera to sleep
 
@@ -79,6 +93,8 @@ enum Ack : uint8_t {
   ACK_OK,        // the camera accepted it
   ACK_REJECTED,  // the camera answered with a non-zero status
   ACK_TIMEOUT,   // no answer at all - link is up but the camera is not talking
+  ACK_COVERED,   // rejected as too soon after a CONFIRMED tag; that tag already
+                 // marks this moment, so it is not a lost tag and does not alert
 };
 Ack     hilightAck();
 uint8_t hilightAckStatus();   // the camera's status byte when ACK_REJECTED
@@ -93,6 +109,19 @@ uint32_t hilightsConfirmed();
 // HiLight fails to land. The launcher turns it into an alert buzz so a tag
 // lost during a game is felt at the time, not discovered in the edit.
 bool takeHilightFailEvent();
+
+// The answer to ONE tracked tag (see hilight(tagId)), oldest first. Unlike
+// hilightAck(), which only knows about the latest tag, this cannot confuse two
+// quick shots: the camera answers commands in the order they were sent, so
+// each answer is matched to the oldest tag still waiting. result is ACK_OK,
+// ACK_REJECTED (status = the camera's byte) or ACK_TIMEOUT (no answer within
+// 2 s, or the link dropped first). Returns false when nothing is waiting.
+struct TagResult {
+  uint32_t id;
+  Ack      result;
+  uint8_t  status;
+};
+bool takeTagResult(TagResult& out);
 
 // --- What the camera says it is doing --------------------------------------
 // Not what we asked it to do. The device registers for status pushes on the

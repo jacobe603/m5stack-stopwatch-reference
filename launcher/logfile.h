@@ -41,6 +41,14 @@ struct Event {
   int32_t     sv, ga;
   uint32_t    possUsMs;  // possession split so far, both sides
   uint32_t    possThemMs;
+  // GoPro HiLight bookkeeping, so the CSV says which shots have NO marker in
+  // the video and must be found by hand. A shot row carries the tag's id and
+  // how it left the device ("sent", "no-link", "send-failed"); the camera's
+  // answer arrives tens of ms later as its own TAG row with the same id
+  // ("confirmed", "rejected", "timeout"). 0 / "" (or nullptr) = no tag, and
+  // writes empty fields.
+  uint32_t    tagId;
+  const char* tag;
 };
 
 // Creates a file named for the current local time, writes the header row, and
@@ -50,9 +58,21 @@ const char* startSession();
 // Appends one row. Opens and closes the file per call - see the note above.
 bool append(const char* path, const Event& e);
 
+// True if the file starts with this build's header row - or does not exist
+// (append() will create it with the right one). False means it was written by
+// a build with different columns and must not be appended to.
+bool headerCurrent(const char* path);
+
 // --- Browsing, for the LOGS app --------------------------------------------
 int    fileCount();
 size_t bytesUsed();
 size_t bytesTotal();
+
+// --- USB serial export, for tools/pulllogs.py -------------------------------
+// LOGLIST     -> "LOGLIST <n>\n", n lines "<path> <bytes>\n", "LOGEND\n"
+// LOGCAT path -> "LOGFILE <path> <bytes>\n", exactly <bytes> bytes, "\nLOGEND\n"
+//                (or "LOGFILE ERR <path>\nLOGEND\n")
+void serialList();
+void serialCat(const char* path);
 
 }  // namespace logfile

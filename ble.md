@@ -239,6 +239,14 @@ It does not rotate, so a direct reconnect by address survives a camera reboot. T
 sessions still encrypted (`enc=1 bonded=1 keysize=16`) with the camera **not** in pairing mode.
 `gopro.cpp` logs all of this, plus the disconnect reason, to serial on every connect.
 
+**A powered-off HERO11 still listens, and a connect wakes it.** After the camera was switched
+off, it kept advertising `FEA6` with no name. The device's next reconnect turned it back on.
+That is why an explicit disconnect persists across reboots (`shot-counter.md`, item 3).
+
+**HiLight spacing.** The camera answers `18 01` (status 1) to a HiLight sent less than about
+0.6-0.8 s after the last one it accepted. `gopro.cpp` logs such a refusal within 1 s of a
+confirmed tag as `ACK_COVERED`, without an alert.
+
 The camera is saved in NVS (`gopro` namespace) and reconnected at power-on. Once one is saved, the
 scan path accepts only that address. See `shot-counter.md`, item 3.
 

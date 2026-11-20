@@ -179,6 +179,69 @@ volatile bool     g_hiFailEvt = false;
 uint32_t          g_hiSentAt  = 0;
 constexpr uint32_t HILIGHT_ACK_TIMEOUT_MS = 2000;
 
+// Per-tag tracking. Every HiLight sent joins `pend` in send order; each
+// HiLight answer resolves the OLDEST pending one, because the camera answers
+// in order. Tracked tags then wait in `res` for takeTagResult(). Touched from
+// the UI task (send, timeout, take) and the NimBLE task (answer, disconnect),
+// so every access is inside g_tagMux - never Serial or BLE calls in there.
+struct Pending { uint32_t id; uint32_t sentAt; bool tracked; };
+constexpr uint8_t TAGQ = 8;   // 8 tags inside the 2 s timeout is not a hockey game
+Pending   g_pend[TAGQ];
+uint8_t   g_pendHead = 0, g_pendN = 0;
+TagResult g_res[TAGQ];
+uint8_t   g_resHead = 0, g_resN = 0;
+uint32_t  g_tagSeq = 0;
+portMUX_TYPE g_tagMux = portMUX_INITIALIZER_UNLOCKED;
+
+// The HERO11 refuses a HiLight that follows the last one it ACCEPTED too
+// closely, answering status 1. Measured 2026-11-20 from a session CSV: sent
+// 250 ms and 550 ms after a confirmed tag -> rejected; 812 ms and 1200 ms ->
+// confirmed. On a rebound the earlier marker is under a second away and
+// already lands on the play, so such a refusal is logged as COVERED and does
+// not alert - buzzing for it would teach the operator to ignore the alert.
+// Measured against the last CONFIRMED send time, not the last attempt: a
+// rejected tag does not restart the camera's window.
+constexpr uint32_t HILIGHT_COVER_MS = 1000;
+bool     g_haveConfirmed = false;
+uint32_t g_lastConfirmedSentAt = 0;
+
+// All four assume g_tagMux is held.
+void pendPush(const Pending& p) {
+  if (g_pendN == TAGQ) {                    // cannot happen in practice; drop oldest
+    g_pendHead = (g_pendHead + 1) % TAGQ;
+    g_pendN--;
+  }
+  g_pend[(g_pendHead + g_pendN) % TAGQ] = p;
+  g_pendN++;
+}
+bool pendPopOldest(Pending& out) {
+  if (!g_pendN) return false;
+  out = g_pend[g_pendHead];
+  g_pendHead = (g_pendHead + 1) % TAGQ;
+  g_pendN--;
+  return true;
+}
+void pendDropNewest() {
+  if (g_pendN) g_pendN--;
+}
+void resolve(const Pending& p, Ack a, uint8_t status) {
+  if (!p.tracked) return;
+  if (g_resN == TAGQ) {                     // nobody is reading; keep the newest
+    g_resHead = (g_resHead + 1) % TAGQ;
+    g_resN--;
+  }
+  g_res[(g_resHead + g_resN) % TAGQ] = {p.id, a, status};
+  g_resN++;
+}
+
+// The link went: every tag still waiting is never going to be answered.
+void timeoutAllPending() {
+  portENTER_CRITICAL(&g_tagMux);
+  Pending p;
+  while (pendPopOldest(p)) resolve(p, ACK_TIMEOUT, 0);
+  portEXIT_CRITICAL(&g_tagMux);
+}
+
 uint32_t g_lastKeepAlive = 0;
 
 // Auto-reconnect. Enabled only after a link has succeeded once, and cleared by
@@ -202,6 +265,12 @@ NimBLEAddress g_peerAddr;
 // The address is stable: the HERO11 uses a static random address that came
 // back identical after a reboot and a fresh scan (ble.md, "Address and bond").
 bool g_peerSaved = false;   // NVS holds what g_peerAddr / g_peer hold now
+
+// The saved camera will not encrypt with us any more and has to be put in
+// pairing mode. Set by a classified secureConnection() failure, cleared by
+// the next successful link. Auto-reconnect keeps trying meanwhile, so putting
+// the camera in pairing mode is all it takes.
+volatile bool g_needsPairing = false;
 
 void loadPeer() {
   Preferences p;
@@ -228,6 +297,26 @@ void savePeer() {
   g_peerSaved = true;
   Serial.printf("[gopro] camera saved: %s(t%u) \"%s\"\n",
                 g_peerAddr.toString().c_str(), g_peerAddr.getType(), g_peer);
+}
+
+// "Leave the camera alone", remembered across reboots. Needed because
+// reconnecting WAKES the camera: the HERO11 keeps BLE listening while powered
+// off, and a connect turns it back on (seen 2026-11-20). Without this, the
+// camera could not be switched off while the device was on, and every device
+// power-up switched it on. Set by an explicit disconnect(), cleared by an
+// explicit connect() and by forgetBonds() (which clears the namespace).
+bool loadPaused() {
+  Preferences p;
+  p.begin("gopro", false);
+  const bool v = p.getBool("paused", false);
+  p.end();
+  return v;
+}
+void savePaused(bool v) {
+  Preferences p;
+  p.begin("gopro", false);
+  if (p.getBool("paused", false) != v) p.putBool("paused", v);
+  p.end();
 }
 
 void clearPeer() {
@@ -258,6 +347,7 @@ class ClientCB : public NimBLEClientCallbacks {
     g_chrQuery = nullptr;
     g_rec      = REC_UNKNOWN;
     resetHealth();
+    timeoutAllPending();
     if (g_hiAck == ACK_PENDING) {
       g_hiStatus = 0;             // silence, not a refusal - the UI says so
       g_hiAck = ACK_TIMEOUT;      // the answer is never coming now
@@ -382,11 +472,28 @@ void handleCommandResp(const uint8_t* m, size_t n) {
 #endif
   if (n < 2) return;
 
+  bool covered = false;
   if (m[0] == CMD_TAG_HILIGHT) {
+    portENTER_CRITICAL(&g_tagMux);
+    Pending p;
+    if (pendPopOldest(p)) {
+      if (m[1] == 0) {
+        g_haveConfirmed = true;
+        g_lastConfirmedSentAt = p.sentAt;
+        resolve(p, ACK_OK, 0);
+      } else {
+        covered = g_haveConfirmed && (p.sentAt - g_lastConfirmedSentAt) < HILIGHT_COVER_MS;
+        resolve(p, covered ? ACK_COVERED : ACK_REJECTED, m[1]);
+      }
+    }
+    portEXIT_CRITICAL(&g_tagMux);
     if (m[1] == 0) {
       g_hiStatus = 0;
       g_hiAck = ACK_OK;
       g_hiOk++;
+    } else if (covered) {
+      g_hiStatus = m[1];
+      g_hiAck    = ACK_COVERED;   // no fail event: nothing was lost
     } else {
       g_hiStatus  = m[1];
       g_hiAck     = ACK_REJECTED;
@@ -394,7 +501,7 @@ void handleCommandResp(const uint8_t* m, size_t n) {
     }
   }
 
-  if (m[1] != 0) {
+  if (m[1] != 0 && !covered) {
     snprintf(g_error, sizeof(g_error), "cmd 0x%02X status %u", m[0], m[1]);
   } else {
     // A command that worked also proves the link is fine, so an older error is
@@ -538,8 +645,38 @@ bool reconnectDirect() {
 bool secureAndDiscover() {
   g_state = SECURING;
   if (!g_client->secureConnection()) {
-    Serial.printf("[gopro] secureConnection failed, lastError=%d\n", g_client->getLastError());
-    setError("pairing failed - forget bonds and retry");
+    // Why it failed decides what to do. The two sides each hold a key; if
+    // only one does, they can never encrypt again, and the old advice
+    // ("forget bonds") was wrong half the time and destructive the other.
+    //
+    // * 0x206 PIN/key missing: the CAMERA lost its key. NimBLE already deletes
+    //   our stale bond and retries as a fresh pairing (NimBLEClient.cpp,
+    //   ENC_CHANGE), so if we still failed, the camera refused to pair - it
+    //   is not in pairing mode.
+    // * 0x23D MIC failure: the keys disagree. Delete our bond for THIS camera
+    //   only, so the next attempt pairs fresh instead of retrying a key that
+    //   cannot work, forever.
+    // * 0x5xx: the camera refused pairing (we have no key, or it wants
+    //   pairing mode). Nothing to delete.
+    // * Anything else (timeouts, link dropped mid-way) is transient: keep the
+    //   bond, a working key must not be thrown away over a bad radio moment.
+    const int err = g_client->getLastError();
+    const NimBLEAddress peer = g_client->getPeerAddress();
+    const bool keyMismatch  = (err == 0x23D);
+    const bool needsPairing = (err == 0x206) || keyMismatch || (err >= 0x500 && err < 0x600);
+    Serial.printf("[gopro] secureConnection failed err=0x%X peer=%s bonded=%d -> %s\n",
+                  err, peer.toString().c_str(), NimBLEDevice::isBonded(peer),
+                  needsPairing ? "needs pairing mode" : "transient, will retry");
+    if (keyMismatch && NimBLEDevice::isBonded(peer)) {
+      NimBLEDevice::deleteBond(peer);
+      Serial.println("[gopro] deleted the stale bond for this camera only");
+    }
+    g_needsPairing = needsPairing;
+    if (needsPairing) {
+      setError("camera forgot us - pairing mode");
+    } else {
+      snprintf(g_error, sizeof(g_error), "pairing failed (0x%X) - retrying", err);
+    }
     g_client->disconnect();
     return false;
   }
@@ -572,6 +709,7 @@ bool secureAndDiscover() {
                 g_peer, g_chrCmd != nullptr, g_chrSet != nullptr, g_chrQuery != nullptr,
                 resp != nullptr, qresp != nullptr);
 
+  g_needsPairing = false;
   const NimBLEAddress linkedAddr = g_client->getPeerAddress();
   const bool changed = !g_havePeerAddr || !(linkedAddr == g_peerAddr);
   g_havePeerAddr = true;
@@ -661,7 +799,12 @@ void connectTask(void*) {
     return;
   }
 
-  snprintf(g_peer, sizeof(g_peer), "%s", target->getName().c_str());
+  // The name rides in the scan response, which a scan does not always catch -
+  // seen 2026-11-20: the saved HERO11 heard with fea6=1 and no name. Keep the
+  // saved camera's name rather than replacing it with a bare address.
+  if (!target->getName().empty() || !g_havePeerAddr || g_peer[0] == '\0') {
+    snprintf(g_peer, sizeof(g_peer), "%s", target->getName().c_str());
+  }
   if (g_peer[0] == '\0') {
     snprintf(g_peer, sizeof(g_peer), "%s", target->getAddress().toString().c_str());
   }
@@ -756,6 +899,12 @@ void begin() {
 bool startIfPaired() {
   loadPeer();
   if (!g_havePeerAddr) return false;
+  if (loadPaused()) {
+    // Deliberately disconnected before the reboot. Leave the radio off and the
+    // camera asleep; LEFT in the GoPro app resumes.
+    Serial.println("[gopro] auto-connect paused by an explicit disconnect");
+    return false;
+  }
   begin();
   // Arm auto-reconnect and backdate the last attempt, so service() starts
   // the first connect on its very next call instead of 20 s from now.
@@ -765,6 +914,7 @@ bool startIfPaired() {
 }
 
 bool hasSavedCamera() { return g_havePeerAddr; }
+bool needsPairing()   { return g_needsPairing; }
 
 void end() {
   if (!g_stackUp) return;
@@ -786,6 +936,7 @@ void end() {
 void connect() {
   if (!g_stackUp || g_taskBusy) return;
   if (g_state == READY) return;
+  savePaused(false);   // an explicit connect lifts a persisted disconnect
   xTaskCreate(connectTask, "gopro", 6144, nullptr, 4, nullptr);
 }
 
@@ -794,6 +945,7 @@ void disconnect() {
   // reconnect within seconds and the button would appear not to work.
   g_autoReconnect = false;
   g_linkLost = false;
+  savePaused(true);    // ...and across a reboot - see loadPaused()
   if (g_client && g_client->isConnected()) g_client->disconnect();
   g_rec = REC_UNKNOWN;
   resetHealth();
@@ -833,7 +985,15 @@ const char* stateText() {
   return "?";
 }
 
-bool hilight() {
+bool hilight(uint32_t* tagId) {
+  // Queued BEFORE the write, for the same reason PENDING is stamped first
+  // below: the answer can arrive before writeValue() returns.
+  portENTER_CRITICAL(&g_tagMux);
+  const uint32_t id = ++g_tagSeq;
+  pendPush({id, millis(), tagId != nullptr});
+  portEXIT_CRITICAL(&g_tagMux);
+  if (tagId) *tagId = id;
+
   // PENDING is stamped BEFORE the write, not after. write() is a blocking
   // write-with-response, and the NimBLE host task runs at a higher priority
   // than this one - it can deliver the camera's command response, setting
@@ -846,11 +1006,28 @@ bool hilight() {
   g_hiSentAt = millis();
 
   if (!write(g_chrCmd, TLV_HILIGHT, sizeof(TLV_HILIGHT))) {
+    // Never left the device, so no answer will come for it. The caller sees
+    // false and records that itself; no TAG result is produced.
+    portENTER_CRITICAL(&g_tagMux);
+    pendDropNewest();
+    portEXIT_CRITICAL(&g_tagMux);
     g_hiAck = ACK_TIMEOUT;      // never even left the device
     g_hiFailEvt = true;
     return false;
   }
   return true;
+}
+
+bool takeTagResult(TagResult& out) {
+  portENTER_CRITICAL(&g_tagMux);
+  const bool have = g_resN > 0;
+  if (have) {
+    out = g_res[g_resHead];
+    g_resHead = (g_resHead + 1) % TAGQ;
+    g_resN--;
+  }
+  portEXIT_CRITICAL(&g_tagMux);
+  return have;
 }
 
 Ack      hilightAck()        { return g_hiAck; }
@@ -911,6 +1088,18 @@ void service() {
     g_hiStatus = 0;               // silence, not a refusal
     g_hiAck = ACK_TIMEOUT;
     g_hiFailEvt = true;
+  }
+  // The same, per tag. Only the oldest can have expired first, since they
+  // were queued in send order.
+  {
+    const uint32_t now = millis();
+    portENTER_CRITICAL(&g_tagMux);
+    while (g_pendN && now - g_pend[g_pendHead].sentAt > HILIGHT_ACK_TIMEOUT_MS) {
+      Pending p;
+      pendPopOldest(p);
+      resolve(p, ACK_TIMEOUT, 0);
+    }
+    portEXIT_CRITICAL(&g_tagMux);
   }
 
   serviceHealthAlerts();

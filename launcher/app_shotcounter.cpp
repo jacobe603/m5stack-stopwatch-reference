@@ -195,7 +195,8 @@ void resetSession() {
 // above) so that leaving the app and coming back APPENDS to the same game
 // rather than starting a second file for it.
 
-void logRow(const char* type, const char* goalie, int32_t sv, int32_t ga) {
+void logRow(const char* type, const char* goalie, int32_t sv, int32_t ga,
+            uint32_t tagId = 0, const char* tag = "") {
   // The file is created lazily, at the first thing worth recording, so idly
   // opening the app never leaves an empty session behind.
   if (!g_logPath[0]) {
@@ -203,11 +204,12 @@ void logRow(const char* type, const char* goalie, int32_t sv, int32_t ga) {
     if (!p[0]) return;                      // no filesystem - counting goes on
     strncpy(g_logPath, p, sizeof(g_logPath) - 1);
     prefs.putString("logf", g_logPath);
-    logfile::append(g_logPath, {"START", "-", 0, -1, -1, 0, 0});
+    logfile::append(g_logPath, {"START", "-", 0, -1, -1, 0, 0, 0, ""});
   }
   possFlush();   // so the possession columns are current as of this row
   logfile::append(g_logPath, {type, goalie, elapsedNow(), sv, ga,
-                              g_st.possMs[POSS_US], g_st.possMs[POSS_THEM]});
+                              g_st.possMs[POSS_US], g_st.possMs[POSS_THEM],
+                              tagId, tag});
 }
 
 inline const char* teamName(uint8_t t) { return t == TEAM_HOME ? "HOME" : "OPP"; }
@@ -252,17 +254,58 @@ void addEvent(uint8_t type) {
   // is best-effort and must never be able to cost a count - if the write
   // blocks, fails, or the camera is asleep, the number on screen is already
   // safe in NVS.
-  if (gopro::isReady()) gopro::hilight();
+  //
+  // The row records how the tag left the device; the camera's answer follows
+  // as a TAG row with the same tag_id (serviceTagResults). With a camera
+  // saved but the link down, the shot is logged "no-link" - a shot with no
+  // marker that must be found by hand - and, if the device is meant to be
+  // connected, it buzzes the alert INSTEAD of the save/goal pattern: a shot
+  // the video will not show must not feel like one that worked. No camera
+  // saved, or deliberately disconnected: no tag, and no fuss.
+  uint32_t    tagId = 0;
+  const char* tag   = "";
+  bool        untagged = false;
+  if (gopro::isReady()) {
+    if (!gopro::hilight(&tagId)) { tag = "send-failed"; tagId = 0; }
+    else tag = "sent";
+  } else if (gopro::hasSavedCamera()) {
+    tag = "no-link";
+    untagged = gopro::autoReconnectEnabled();
+  }
 
   // Log after the HiLight for the same reason the count is saved before it:
   // the tag wants to land as close to the button press as possible, and a
   // FATFS write is the slowest thing on this path.
+  Serial.printf("[shots] %s tag %lu %s%s\n", type == EV_SAVE ? "SAVE" : "GOAL",
+                (unsigned long)tagId, tag[0] ? tag : "(no camera)", untagged ? " ALERT" : "");
   logRow(type == EV_SAVE ? "SAVE" : "GOAL", teamName(g_team),
-         g_st.saves[g_team], g_st.goals[g_team]);
+         g_st.saves[g_team], g_st.goals[g_team], tagId, tag);
 
-  ui::buzz(type == EV_SAVE ? ui::BUZZ_TICK : ui::BUZZ_DOUBLE);
+  ui::buzz(untagged ? ui::BUZZ_ALERT
+                    : (type == EV_SAVE ? ui::BUZZ_TICK : ui::BUZZ_DOUBLE));
   ui::flash(type == EV_SAVE ? ui::COL_SAVE : ui::COL_GOAL);
   g_dirty = true;
+}
+
+// The camera's answer to each tag, as its own row: tag_id joins it to the
+// SAVE/GOAL row that sent it. A separate row rather than editing the shot
+// row, because the log is append-only and closed after every write - and the
+// answer, tens of ms later, is not worth holding the shot row back for: a
+// power-off in that window would lose the shot, not just its answer.
+void serviceTagResults() {
+  gopro::TagResult r;
+  while (gopro::takeTagResult(r)) {
+    char tag[24];
+    switch (r.result) {
+      case gopro::ACK_OK:       snprintf(tag, sizeof(tag), "confirmed"); break;
+      case gopro::ACK_REJECTED: snprintf(tag, sizeof(tag), "rejected-%u", (unsigned)r.status); break;
+      // Refused as too soon after a confirmed tag, which marks this moment.
+      case gopro::ACK_COVERED:  snprintf(tag, sizeof(tag), "covered"); break;
+      default:                  snprintf(tag, sizeof(tag), "timeout"); break;
+    }
+    Serial.printf("[shots] tag %lu -> %s\n", (unsigned long)r.id, tag);
+    logRow("TAG", "-", -1, -1, r.id, tag);
+  }
 }
 
 // Removes the most recent event OF THE GIVEN TYPE for the active team, so
@@ -399,7 +442,9 @@ void drawMain() {
   if (gopro::state() != gopro::OFF) {
     const bool linked = gopro::isReady();
     if (linked || gopro::autoReconnectEnabled()) {
-      const char* label = "GP..";
+      // "GP PAIR": the camera will not encrypt with us any more. Retrying
+      // will not fix it - put the camera in pairing mode (see gopro.h).
+      const char* label = gopro::needsPairing() ? "GP PAIR" : "GP..";
       uint16_t    col   = ui::COL_WARN;
       char line[48];
       if (linked) {
@@ -524,6 +569,14 @@ void onEnter() {
   // Resume this session's log file if there is one. Without this, stepping out
   // to check the GoPro and coming back would split one game across two CSVs.
   if (prefs.getString("logf", g_logPath, sizeof(g_logPath)) == 0) g_logPath[0] = '\0';
+  // ...but not one written by an older build with different columns: rows in
+  // the new format under the old header would be misread by anything that
+  // parses by column name. Start a fresh file for the rest of the session.
+  if (g_logPath[0] && !logfile::headerCurrent(g_logPath)) {
+    Serial.printf("[shots] %s has an older column layout - continuing in a new file\n", g_logPath);
+    g_logPath[0] = '\0';
+    prefs.remove("logf");
+  }
   g_team = TEAM_HOME;
   g_pendingTeam = -1;
   g_prompt = (totalShots() > 0);
@@ -542,6 +595,7 @@ void onLoop() {
     return;
   }
 
+  serviceTagResults();
   if (g_advanced) serviceOrientation();
 
   // wasClicked() and wasHold() are mutually exclusive states in M5Unified, so

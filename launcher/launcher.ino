@@ -129,13 +129,17 @@ void sendScreenshot() {
 // single byte so line noise or a stray keypress in a terminal cannot dump
 // 438 KB into the middle of someone's log capture.
 void serviceScreenshot() {
-  static char buf[16];
+  // Room for "LOGCAT " plus a session path ("/shots-YYYYMMDD-HHMM-N.csv").
+  static char buf[64];
   static uint8_t n = 0;
   while (Serial.available()) {
     const char c = (char)Serial.read();
     if (c == '\n' || c == '\r') {
       buf[n] = '\0';
       if (strcmp(buf, "SCREENSHOT") == 0) sendScreenshot();
+      // Session logs over USB - see tools/pulllogs.py.
+      else if (strcmp(buf, "LOGLIST") == 0) logfile::serialList();
+      else if (strncmp(buf, "LOGCAT ", 7) == 0) logfile::serialCat(buf + 7);
       n = 0;
     } else if (n < sizeof(buf) - 1) {
       buf[n++] = c;

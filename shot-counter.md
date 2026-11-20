@@ -230,9 +230,9 @@ wall-clock, so pauses between drills or between periods do not inflate the shot 
 | 4 | History — per-session CSV on FFat | **done, verified on device** |
 | 4b | Review previous sessions **on-device** | not started — files come off over Wi-Fi instead |
 | 5 | Export — Wi-Fi serving CSV, file index on port 80 | **done, verified: joins the LAN in `config.h` as a station** |
-| 5b | SoftAP export, for a rink with no usable Wi-Fi | not started |
+| 5b | SoftAP export, for a rink with no usable Wi-Fi | not started; **USB export works anywhere**: `tools/pulllogs.py` (2026-11-20) |
 | 6 | Power tuning — measured runtime, dim/blank policy, verify a 90-minute session | not started |
-| 7 | GoPro hardening — camera battery + card space, tag-or-alert, auto-connect at boot, reconnect robustness + regression checklist. See "GoPro improvements — planned" | **built 2026-11-20:** item 1 (battery, time left, card, temperature), item 3 (reconnect at power-on), 7.4 (saved camera only); 7.1 logging to serial; rest not started |
+| 7 | GoPro hardening — camera battery + card space, tag-or-alert, auto-connect at boot, reconnect robustness + regression checklist. See "GoPro improvements — planned" | **built 2026-11-20:** items 1 (camera health), 2 (tag-or-alert, tag columns), 3 (reconnect at power-on), 7.2 (stale-key classification), 7.4 (saved camera only); 7.1 logging to serial; items 4-6, 7.5-7.7 not started |
 
 The counter is worth using for a real practice before any of the rest. The things most likely to be
 wrong are the haptic vocabulary and whether the number is readable at a glance — only ice time will
@@ -327,11 +327,31 @@ in its worst case, paused with the longest label. **Not yet felt:** the alert bu
 Nothing has crossed a threshold. The thresholds are a first guess for a game and are constants
 at the top of `gopro.cpp`.
 
-### 2. A shot that cannot be tagged must not be silent
+### 2. A shot that cannot be tagged must not be silent — BUILT 2026-11-20
 
-`addEvent()` only sends a HiLight `if (gopro::isReady())`. When the link is down, the shot gets the
-normal save/goal buzz and no marker, with no alert. (A tag that IS sent and then rejected or
-unanswered already buzzes `BUZZ_ALERT` via `takeHilightFailEvent()`.)
+Before, `addEvent()` sent a HiLight only `if (gopro::isReady())`. With the link down, the shot got
+the normal save/goal buzz, no marker, and no alert.
+
+**Built and verified on device:**
+- **Alert on an untaggable shot.** A shot taken while a camera is saved, auto-reconnect is armed,
+  and the link is down buzzes `BUZZ_ALERT` *instead of* the save/goal pattern. It is logged
+  `no-link`. With no camera saved, or after a deliberate disconnect, it logs `no-link` silently.
+- **Two CSV columns, `tag_id` and `tag`.** The SAVE/GOAL row records how the tag left the device:
+  `sent`, `no-link` or `send-failed`. The camera's answer follows as a `TAG` row with the same
+  `tag_id`: `confirmed`, `covered`, `rejected-N` or `timeout`. Join on `tag_id`.
+- **Per-tag matching.** `gopro.cpp` keeps a FIFO of tags in flight. The camera answers in order,
+  so each answer resolves the oldest pending tag, and two quick shots cannot be confused.
+- **Old CSV layout.** A session file with the old 10-column header is not appended to. The rest of
+  the session continues in a new file.
+- **`covered`.** The HERO11 refuses a HiLight sent within ~0.6-0.8 s of the last one it accepted
+  (measured: 250 and 550 ms rejected; 812 and 1200 ms confirmed). A refusal within 1 s of a
+  confirmed tag is logged `covered` and does **not** alert, because that marker already lands on
+  the rebound. **Built, not yet felt on device.**
+
+**Seen in a real CSV:** the camera answered in 110-200 ms. A `no-link` save and goal were logged
+while the camera was off.
+
+The original plan, for reference:
 
 - **Alert buzz** when a shot cannot be tagged because the link is down — only if a camera has been
   paired, so a session without a camera stays quiet.
@@ -368,6 +388,13 @@ the next attempt after the camera came back.
 **0 s** of video left. That buzzed a card alert and a "5 minutes left" alert on every camera
 power-on. BUSY now means "not known yet", and video time counts only while the card reports OK.
 See `lessons-learned.md`.
+
+**Reconnecting wakes the camera.** A powered-off HERO11 keeps BLE listening, and the device's
+connect turns it back on (seen 2026-11-20). At the rink that is a feature, because a camera
+switched off by accident comes back. It also means the camera cannot be left off while the
+device is on. So an explicit **disconnect (hold left in the GoPro app) persists across reboots**
+(NVS `gopro/paused`), and the GoPro screen shows "auto-connect paused / LEFT to reconnect". An
+explicit connect lifts it, and Forget clears it.
 
 **Open question:** while linked and idle, the camera battery fell about 0.6% a minute (65% to 57%
 in 13 min). That is faster than while recording earlier. It may be the 3 s keep-alive holding the
@@ -427,6 +454,18 @@ ways to get there:
    that camera's* bond (`NimBLEDevice::deleteBond(addr)`) and pair fresh once. The camera may
    still need to be in pairing mode for that attempt, but the device stops looping on a key that
    cannot work. Make `forgetBonds()` per-camera the same way.
+   **Built 2026-11-20.** NimBLE already handles the textbook case. On `0x206` (PIN/key missing)
+   it deletes the bond itself and retries as a fresh pairing (`NimBLEClient.cpp`, ENC_CHANGE).
+   `gopro.cpp` classifies what is left:
+   - `0x206`, `0x23D` (MIC failure: deletes this camera's bond only) and `0x5xx` (the camera
+     refused pairing) mean **"camera forgot us"**. The GoPro screen says to put the camera in
+     pairing mode, and the shot counter shows `GP PAIR`.
+   - Anything else is **transient**: the bond is kept, and the device retries.
+
+   A real `0x208` timeout mid-secure (camera powering off) was correctly classed as transient. The
+   forgotten-key path is **not yet seen on device**: testing it needs the camera's Reset
+   Connections, which also unpairs the phone. `forgetBonds()` still deletes all bonds. With the
+   GoPro as the only BLE user, that is what "forget" should do.
 3. **Reconnect at power-on** — item 3 above. **Done 2026-11-20.**
 4. **Reconnect only to your own camera.** **Done 2026-11-20:** once a camera is saved, the scan
    accepts only that address and logs any other GoPro as "not the saved camera". The scan path connects to *the first GoPro it hears*

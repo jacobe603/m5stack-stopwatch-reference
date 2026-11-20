@@ -15,7 +15,7 @@ char g_path[48] = "";
 // file has gone missing - see the note there.
 const char* CSV_HEADER =
     "utc,local,session_clock,session_ms,goalie,event,"
-    "saves,goals,poss_us_ms,poss_them_ms\r\n";
+    "saves,goals,poss_us_ms,poss_them_ms,tag_id,tag\r\n";
 
 // Both stamps for one instant. Taking them from a single time(nullptr) matters:
 // two calls could straddle a second boundary and put a row's UTC and local
@@ -93,15 +93,33 @@ bool append(const char* path, const Event& e) {
   if (e.sv < 0) sv[0] = '\0'; else snprintf(sv, sizeof(sv), "%ld", (long)e.sv);
   if (e.ga < 0) ga[0] = '\0'; else snprintf(ga, sizeof(ga), "%ld", (long)e.ga);
 
+  char tagId[12];
+  if (e.tagId == 0) tagId[0] = '\0'; else snprintf(tagId, sizeof(tagId), "%lu", (unsigned long)e.tagId);
+
   const uint32_t sec = e.sessionMs / 1000;
-  f.printf("%s,%s,%02u:%02u,%u,%s,%s,%s,%s,%u,%u\r\n",
+  f.printf("%s,%s,%02u:%02u,%u,%s,%s,%s,%s,%u,%u,%s,%s\r\n",
            utc, local,
            (unsigned)(sec / 60), (unsigned)(sec % 60), (unsigned)e.sessionMs,
            e.goalie, e.type,
            sv, ga,
-           (unsigned)e.possUsMs, (unsigned)e.possThemMs);
+           (unsigned)e.possUsMs, (unsigned)e.possThemMs,
+           tagId, e.tag ? e.tag : "");
   f.close();
   return true;
+}
+
+bool headerCurrent(const char* path) {
+  if (!path || !path[0] || !begin()) return true;
+  if (!FFat.exists(path)) return true;
+  File f = FFat.open(path, FILE_READ);
+  if (!f) return true;
+  char line[128];
+  const size_t n = f.readBytesUntil('\n', line, sizeof(line) - 1);
+  f.close();
+  line[n] = '\0';
+  // Compare without the line ending; CSV_HEADER carries "\r\n".
+  const size_t hl = strlen(CSV_HEADER) - 2;
+  return n >= hl && strncmp(line, CSV_HEADER, hl) == 0;
 }
 
 int fileCount() {
@@ -121,5 +139,47 @@ int fileCount() {
 
 size_t bytesUsed()  { return begin() ? FFat.usedBytes()  : 0; }
 size_t bytesTotal() { return begin() ? FFat.totalBytes() : 0; }
+
+// --- USB serial export (tools/pulllogs.py) ---------------------------------
+// The Wi-Fi export only works on the network in config.h, which is exactly
+// what a rink does not have. Over USB there is nothing to configure. Framing
+// is a size-prefixed header so the host reads exactly the file's bytes and
+// knows if it was cut short.
+
+void serialList() {
+  if (!begin()) {
+    Serial.print("LOGLIST 0\nLOGEND\n");
+    return;
+  }
+  File dir = FFat.open("/");
+  Serial.printf("LOGLIST %d\n", dir ? fileCount() : 0);
+  if (dir) {
+    File f = dir.openNextFile();
+    while (f) {
+      if (!f.isDirectory()) {
+        const char* name = f.name();
+        Serial.printf("%s%s %u\n", name[0] == '/' ? "" : "/", name, (unsigned)f.size());
+      }
+      f.close();
+      f = dir.openNextFile();
+    }
+    dir.close();
+  }
+  Serial.print("LOGEND\n");
+}
+
+void serialCat(const char* path) {
+  File f = (begin() && path && path[0] == '/') ? FFat.open(path, FILE_READ) : File();
+  if (!f || f.isDirectory()) {
+    Serial.printf("LOGFILE ERR %s\nLOGEND\n", path ? path : "");
+    return;
+  }
+  Serial.printf("LOGFILE %s %u\n", path, (unsigned)f.size());
+  uint8_t buf[512];
+  size_t n;
+  while ((n = f.read(buf, sizeof(buf))) > 0) Serial.write(buf, n);
+  f.close();
+  Serial.print("\nLOGEND\n");
+}
 
 }  // namespace logfile

@@ -681,3 +681,34 @@ appeared.
 Map the transitional codes (BUSY here) to "unknown". Gate dependent values on the state that makes
 them meaningful: video time means nothing until the card is OK. Before trusting an alert path,
 test it across the other side's reboot as well as your own.
+
+### Reconnecting to a camera turns it on
+
+Auto-reconnect was built to bring the link back after a drop. Its first real test showed it also
+**wakes a camera that was switched off**: the HERO11 keeps BLE listening while off, and a connect
+powers it up. That is good during a game. Outside one it meant the camera could not be left off
+while the device was on, and every device power-up switched it on.
+
+**Rule:** before automating a connection, find out what connecting does to the other side. The
+fix was not to stop reconnecting. It was to make "leave it alone" an explicit, persistent state
+(disconnect survives a reboot) rather than something a reboot silently undoes.
+
+### The camera rate-limits HiLights, and a rejection is not always a lost tag
+
+Fast presses got `rejected-1` and an alert buzz. The session CSV supplied the timing: rejected at
+250 and 550 ms after an accepted tag, confirmed at 812 and 1200 ms. A refusal that close to a
+confirmed tag loses nothing, because that marker is already on the play. So it is now logged
+`covered` without an alert.
+
+**Rule:** an error code says what the other side did, not whether anything was lost. Decide what
+an alert means for the user ("a shot has no marker"), then map codes to it, using measured timing
+from a log rather than a guess.
+
+### The log found a clock problem nobody was looking for
+
+The first session CSV pulled over USB was named `shots-20000411-...`: the RTC had been reset to
+2000 some time since the August validation. Counting and HiLights do not care, but every wall-clock
+column in the log is wrong for reconciling against video. Nothing on screen shows the year.
+
+**Rule:** look at the real output file, not just the serial log of the code that writes it. Fix
+with the WI-FI TIME app. A USB `SETTIME` command would avoid needing the configured network.

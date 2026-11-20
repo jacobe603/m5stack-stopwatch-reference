@@ -183,6 +183,7 @@ Lay out radially from **(234, 234)**.
 | [`llm-development.md`](llm-development.md) | **How this repo is built for LLM-assisted firmware work**, and why |
 | [`tools/capture.py`](tools/capture.py) | Bounded serial capture that does not trip download mode, and survives a reset |
 | [`tools/screenshot.py`](tools/screenshot.py) | Pulls the panel's framebuffer over USB and writes a PNG — real pixels, no camera |
+| [`tools/pulllogs.py`](tools/pulllogs.py) | Copies session CSVs off the device over USB — the export that works without Wi-Fi |
 | [`docs/`](docs/) | Official C152 datasheet PDF |
 
 ## The shot counter, in one paragraph

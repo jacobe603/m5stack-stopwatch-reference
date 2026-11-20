@@ -178,6 +178,20 @@ void draw() {
         }
         break;
     }
+  } else if (gopro::needsPairing()) {
+    // Not a range or power problem - the camera refused our key, so retrying
+    // as-is will never work. The fix is on the camera; once it is in pairing
+    // mode the background reconnect pairs fresh on its next attempt.
+    ui::text("camera forgot this device", 210, ui::COL_WARN, &fonts::Font2, 1);
+    ui::text("put camera in pairing mode", 234, 0x39C7, &fonts::Font2, 1);
+    ui::text("Connections >", 262, 0x39C7, &fonts::Font2, 1);
+    ui::text("Connect Device", 284, 0x39C7, &fonts::Font2, 1);
+  } else if (gopro::hasSavedCamera() && !gopro::autoReconnectEnabled() &&
+             st != gopro::SCANNING && st != gopro::CONNECTING && st != gopro::SECURING) {
+    // Known camera, deliberately disconnected - and that sticks across a
+    // reboot, because reconnecting would wake the camera.
+    ui::text("auto-connect paused", 210, 0x39C7, &fonts::Font2, 1);
+    ui::text("LEFT to reconnect", 234, 0x39C7, &fonts::Font2, 1);
   } else if (gopro::autoReconnectEnabled()) {
     // A camera we already know: no pairing mode needed, just a camera that is
     // on and in range. Saying "pairing mode" here sends you to the wrong menu.
