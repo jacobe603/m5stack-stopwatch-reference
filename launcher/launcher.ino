@@ -307,6 +307,11 @@ void setup() {
   // Set the BLE name before anything can bring the stack up - it is baked in
   // at init() and cannot be changed afterwards.
   blecore::setName(BLE_DEVICE_NAME);
+
+  // Boot straight into the GoPro app rather than the launcher: pairing and
+  // starting the camera is the first thing done at the rink, and opening the
+  // app is what brings the BLE stack up. loop() performs the switch.
+  requestApp(&APP_GOPRO);
 }
 
 void loop() {

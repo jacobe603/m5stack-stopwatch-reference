@@ -57,7 +57,8 @@ void requestExitToLauncher();
 
 // Force the launcher to open a specific app, from anywhere - for something
 // time-critical arriving in the background that must interrupt whatever is on
-// screen rather than wait to be found. Currently unused.
+// screen rather than wait to be found. Also used once at boot to start in
+// the GoPro app.
 void requestApp(const App* app);
 
 // --- Registered apps -------------------------------------------------------

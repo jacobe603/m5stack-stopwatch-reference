@@ -40,6 +40,15 @@
 // cancels over a period, but a stretch of play where the device is not being
 // turned is simply not being measured.
 //
+// --- Advanced features: a Settings toggle, OFF by default ------------------
+//
+// With ADVANCED SHOT COUNTER off (sys/scadv = false), the app counts YOUR
+// goalie only: the orientation switch is not polled, possession does not
+// accrue, and the possession row and the opponent block are not drawn. Every
+// shot still counts, logs and fires a HiLight exactly as before. The flag is
+// read on entry, so changing it in Settings takes effect next time the app
+// opens. Counts already recorded for OPP are kept, just not shown.
+//
 // Controls (identical in both modes):
 //   BtnA (left / thumb)        click -> SAVE   hold -> REMOVE a save
 //   BtnB (right / forefinger)  click -> GOAL   hold -> REMOVE a goal
@@ -97,6 +106,8 @@ uint8_t  g_team = TEAM_HOME;
 // Kept in NVS too, so re-entering the app resumes the same file.
 char     g_logPath[48] = "";
 
+bool     g_advanced  = false;   // Settings: flip-to-switch + possession
+
 bool     g_running   = false;
 uint32_t g_runStart  = 0;
 
@@ -125,6 +136,7 @@ uint32_t g_possStart = 0;
 inline uint8_t possBucket() { return (g_team == TEAM_HOME) ? POSS_THEM : POSS_US; }
 
 uint32_t possNow(uint8_t b) {
+  if (!g_advanced) return g_st.possMs[b];
   return (g_running && possBucket() == b) ? g_st.possMs[b] + (millis() - g_possStart)
                                           : g_st.possMs[b];
 }
@@ -133,7 +145,7 @@ uint32_t possNow(uint8_t b) {
 // it is safe before any write or mode change - and it MUST run before g_team
 // moves, or the segment lands on the side that did not play it.
 void possFlush() {
-  if (!g_running) return;
+  if (!g_running || !g_advanced) return;   // simple mode: possession never accrues
   const uint32_t now = millis();
   g_st.possMs[possBucket()] += now - g_possStart;
   g_possStart = now;
@@ -347,7 +359,8 @@ void drawPrompt() {
   ui::text("SESSION IN PROGRESS", 120, ui::COL_DIM, &fonts::Font2, 1);
 
   char buf[24];
-  snprintf(buf, sizeof(buf), "%u", (unsigned)totalShots());
+  snprintf(buf, sizeof(buf), "%u",
+           (unsigned)(g_advanced ? totalShots() : shotsOf(TEAM_HOME)));
   ui::bigNumber(buf, 205, ui::COL_TEXT, 2);
   ui::text("SHOTS RECORDED", 262, ui::COL_DIM, &fonts::Font2, 1);
 
@@ -421,52 +434,55 @@ void drawMain() {
     ui::text(pct, 324, ui::COL_ACCENT, &fonts::Font4, 1);
   }
 
-  // Time of possession. Only the side currently accruing is lit, so a glance
-  // confirms the flip actually took - and with the clock paused NEITHER is,
-  // because nothing is accruing. Dim by default: this is context for the
-  // counts above, not a number to be read mid-play.
-  {
-    const uint32_t us = possNow(POSS_US), them = possNow(POSS_THEM);
-    const uint32_t tot = us + them;
-    char pu[16], pt[16];
-    if (tot < 1000) {
-      // Under a second of play. A percentage here would swing wildly and mean
-      // nothing, which is the same mistake as showing ".000" after one goal.
-      snprintf(pu, sizeof(pu), "US --");
-      snprintf(pt, sizeof(pt), "OPP --");
-    } else {
-      // Round ONE side and derive the other. Rounding both independently can
-      // put 51% next to 50%, which reads as a broken display.
-      const unsigned u = (unsigned)(((uint64_t)us * 100 + tot / 2) / tot);
-      snprintf(pu, sizeof(pu), "US %u%%", u);
-      snprintf(pt, sizeof(pt), "OPP %u%%", 100 - u);
+  // Simple mode shows your goalie only - see the note at the top.
+  if (g_advanced) {
+    // Time of possession. Only the side currently accruing is lit, so a glance
+    // confirms the flip actually took - and with the clock paused NEITHER is,
+    // because nothing is accruing. Dim by default: this is context for the
+    // counts above, not a number to be read mid-play.
+    {
+      const uint32_t us = possNow(POSS_US), them = possNow(POSS_THEM);
+      const uint32_t tot = us + them;
+      char pu[16], pt[16];
+      if (tot < 1000) {
+        // Under a second of play. A percentage here would swing wildly and mean
+        // nothing, which is the same mistake as showing ".000" after one goal.
+        snprintf(pu, sizeof(pu), "US --");
+        snprintf(pt, sizeof(pt), "OPP --");
+      } else {
+        // Round ONE side and derive the other. Rounding both independently can
+        // put 51% next to 50%, which reads as a broken display.
+        const unsigned u = (unsigned)(((uint64_t)us * 100 + tot / 2) / tot);
+        snprintf(pu, sizeof(pu), "US %u%%", u);
+        snprintf(pt, sizeof(pt), "OPP %u%%", 100 - u);
+      }
+      const uint8_t live = possBucket();
+      M5.Display.setFont(&fonts::Font2);
+      M5.Display.setTextSize(1);
+      M5.Display.setTextDatum(middle_center);
+      M5.Display.setTextColor(
+          (g_running && live == POSS_US) ? ui::COL_ACCENT : ui::COL_DIM, ui::COL_BG);
+      M5.Display.drawString(pu, ui::CX - 62, 350);
+      M5.Display.setTextColor(
+          (g_running && live == POSS_THEM) ? ui::COL_ACCENT : ui::COL_DIM, ui::COL_BG);
+      M5.Display.drawString(pt, ui::CX + 62, 350);
     }
-    const uint8_t live = possBucket();
-    M5.Display.setFont(&fonts::Font2);
-    M5.Display.setTextSize(1);
-    M5.Display.setTextDatum(middle_center);
-    M5.Display.setTextColor(
-        (g_running && live == POSS_US) ? ui::COL_ACCENT : ui::COL_DIM, ui::COL_BG);
-    M5.Display.drawString(pu, ui::CX - 62, 350);
-    M5.Display.setTextColor(
-        (g_running && live == POSS_THEM) ? ui::COL_ACCENT : ui::COL_DIM, ui::COL_BG);
-    M5.Display.drawString(pt, ui::CX + 62, 350);
-  }
 
-  // Opponent block: always visible, deliberately secondary. Highlighted only
-  // while it is the active counter, which is also the state you would see if
-  // you flipped up mid-dwell.
-  const bool oppActive = (g_team == TEAM_OPP);
-  M5.Display.drawFastHLine(ui::CX - 120, 366, 240, 0x2104);
+    // Opponent block: always visible, deliberately secondary. Highlighted only
+    // while it is the active counter, which is also the state you would see if
+    // you flipped up mid-dwell.
+    const bool oppActive = (g_team == TEAM_OPP);
+    M5.Display.drawFastHLine(ui::CX - 120, 366, 240, 0x2104);
 
-  char opp[48];
-  snprintf(opp, sizeof(opp), "OPP %u   %u-%u",
-           (unsigned)shotsOf(TEAM_OPP),
-           (unsigned)g_st.saves[TEAM_OPP],
-           (unsigned)g_st.goals[TEAM_OPP]);
-  ui::text(opp, 390, oppActive ? ui::COL_WARN : 0x5AEB, &fonts::Font2, 1);
-  if (oppActive) {
-    ui::text("ACTIVE - SCREEN DOWN", 414, ui::COL_WARN, &fonts::Font2, 1);
+    char opp[48];
+    snprintf(opp, sizeof(opp), "OPP %u   %u-%u",
+             (unsigned)shotsOf(TEAM_OPP),
+             (unsigned)g_st.saves[TEAM_OPP],
+             (unsigned)g_st.goals[TEAM_OPP]);
+    ui::text(opp, 390, oppActive ? ui::COL_WARN : 0x5AEB, &fonts::Font2, 1);
+    if (oppActive) {
+      ui::text("ACTIVE - SCREEN DOWN", 414, ui::COL_WARN, &fonts::Font2, 1);
+    }
   }
 
   ui::batteryArc();
@@ -477,6 +493,12 @@ void drawMain() {
 // --- App lifecycle ---------------------------------------------------------
 
 void onEnter() {
+  {
+    Preferences sys;
+    sys.begin("sys", true);
+    g_advanced = sys.getBool("scadv", false);
+    sys.end();
+  }
   prefs.begin("shotcnt", false);
   load();
   // Resume this session's log file if there is one. Without this, stepping out
@@ -500,7 +522,7 @@ void onLoop() {
     return;
   }
 
-  serviceOrientation();
+  if (g_advanced) serviceOrientation();
 
   // wasClicked() and wasHold() are mutually exclusive states in M5Unified, so
   // a hold never also fires a click. Never use isPressed() to count - it is
@@ -556,7 +578,7 @@ void onExit() {
 
 const App APP_SHOTCOUNTER = {
   "SHOT COUNTER",
-  "two goalies, flip to switch",
+  "saves / goals / HiLight",
   ui::COL_SAVE,
   onEnter,
   onLoop,
