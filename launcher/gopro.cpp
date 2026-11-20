@@ -3,6 +3,7 @@
 #include "ble_core.h"
 
 #include <NimBLEDevice.h>
+#include <Preferences.h>
 
 // GOPRO_PROBE = 1: on every link-up, dump the camera's hardware info, all of
 // its statuses and all of its settings to serial, register for EVERY status
@@ -137,6 +138,22 @@ volatile int8_t  g_hot      = -1;
 volatile int8_t  g_cold     = -1;
 uint32_t         g_lastVideoPoll = 0;
 
+// What the rest of the device should believe, as opposed to the raw values.
+// Seen on the HERO11 on 2026-11-20: for a moment after the camera powers on,
+// it reports storage 4 (BUSY) and 0 s of video left, then 0 (OK) and the real
+// figure. Taken at face value that buzzed a card alert AND a "5 minutes left"
+// alert on every camera power-on. So BUSY means "not known yet", and video
+// time counts only while the card says OK - a full or missing card raises its
+// own alert, and a 0 s beside it would only be a second buzz for one problem.
+constexpr int STORAGE_BUSY = 4;
+int effStorage() {
+  const int s = g_storage;
+  return s == STORAGE_BUSY ? -1 : s;
+}
+int32_t effVideo() {
+  return g_storage == 0 ? (int32_t)g_videoS : -1;
+}
+
 void resetHealth() {
   g_batt = -1;
   g_videoS = -1;
@@ -176,6 +193,52 @@ constexpr uint32_t RECONNECT_INTERVAL_MS = 20000;
 // battery listening on all three advertising channels.
 bool          g_havePeerAddr = false;
 NimBLEAddress g_peerAddr;
+
+// The camera is remembered across power cycles in NVS namespace "gopro", so
+// an accidental double-press of the power button mid-game costs a reconnect
+// (seconds) instead of every tag until someone opens the GoPro app. Written on
+// a successful link, only when it changed; cleared by forgetBonds().
+//
+// The address is stable: the HERO11 uses a static random address that came
+// back identical after a reboot and a fresh scan (ble.md, "Address and bond").
+bool g_peerSaved = false;   // NVS holds what g_peerAddr / g_peer hold now
+
+void loadPeer() {
+  Preferences p;
+  p.begin("gopro", false);
+  const String a = p.getString("addr", "");
+  const uint8_t t = p.getUChar("type", 0);
+  const String n = p.getString("name", "");
+  p.end();
+  if (a.length() != 17) return;   // "aa:bb:cc:dd:ee:ff"
+  g_peerAddr = NimBLEAddress(std::string(a.c_str()), t);
+  g_havePeerAddr = true;
+  g_peerSaved = true;
+  snprintf(g_peer, sizeof(g_peer), "%s", n.c_str());
+  Serial.printf("[gopro] saved camera %s(t%u) \"%s\"\n", a.c_str(), t, g_peer);
+}
+
+void savePeer() {
+  Preferences p;
+  p.begin("gopro", false);
+  p.putString("addr", g_peerAddr.toString().c_str());
+  p.putUChar("type", g_peerAddr.getType());
+  p.putString("name", g_peer);
+  p.end();
+  g_peerSaved = true;
+  Serial.printf("[gopro] camera saved: %s(t%u) \"%s\"\n",
+                g_peerAddr.toString().c_str(), g_peerAddr.getType(), g_peer);
+}
+
+void clearPeer() {
+  Preferences p;
+  p.begin("gopro", false);
+  p.clear();
+  p.end();
+  g_havePeerAddr = false;
+  g_peerSaved = false;
+  g_peer[0] = '\0';
+}
 
 void setError(const char* msg) {
   snprintf(g_error, sizeof(g_error), "%s", msg);
@@ -509,8 +572,11 @@ bool secureAndDiscover() {
                 g_peer, g_chrCmd != nullptr, g_chrSet != nullptr, g_chrQuery != nullptr,
                 resp != nullptr, qresp != nullptr);
 
+  const NimBLEAddress linkedAddr = g_client->getPeerAddress();
+  const bool changed = !g_havePeerAddr || !(linkedAddr == g_peerAddr);
   g_havePeerAddr = true;
-  g_peerAddr = g_client->getPeerAddress();
+  g_peerAddr = linkedAddr;
+  if (changed || !g_peerSaved) savePeer();
   g_lastKeepAlive = millis();
   g_autoReconnect = true;
   g_rec = REC_UNKNOWN;   // until the camera answers, we do not know
@@ -552,7 +618,8 @@ void connectTask(void*) {
     return;
   }
 
-  g_peer[0] = '\0';
+  // Keep a saved camera's name for the screen; only a fresh pair starts blank.
+  if (!g_havePeerAddr) g_peer[0] = '\0';
   g_state = SCANNING;
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setActiveScan(true);
@@ -569,17 +636,24 @@ void connectTask(void*) {
     const bool svc  = d->isAdvertisingService(SVC_CONTROL_QUERY);
     const bool name = d->getName().rfind("GoPro", 0) == 0;
     if (svc || name) {
-      // Log every candidate, not just the one taken: at a rink, a second
-      // GoPro is how the wrong camera gets picked.
+      // Once a camera is saved, ONLY that camera. Reconnecting now happens
+      // unattended from power-on, and at a rink full of other parents'
+      // GoPros "the first one heard" would try to pair with a stranger's
+      // camera, fail, and look exactly like a broken bond. Pairing a
+      // different camera means Forget first, which clears the saved one.
+      const bool ours = !g_havePeerAddr || d->getAddress() == g_peerAddr;
+      // Log every candidate, not just the one taken.
       Serial.printf("[gopro]   candidate %s(t%u) \"%s\" rssi=%d fea6=%d%s\n",
                     d->getAddress().toString().c_str(), d->getAddress().getType(),
-                    d->getName().c_str(), d->getRSSI(), svc, target ? "" : "  <- taken");
-      if (!target) target = d;
+                    d->getName().c_str(), d->getRSSI(), svc,
+                    !ours ? "  (not the saved camera)" : (target ? "" : "  <- taken"));
+      if (ours && !target) target = d;
     }
   }
 
   if (!target) {
-    setError("no GoPro found - is it in pairing mode?");
+    setError(g_havePeerAddr ? "camera not found - is it on?"
+                            : "no GoPro found - is it in pairing mode?");
     g_state = FAILED;
     scan->clearResults();
     g_taskBusy = false;
@@ -636,8 +710,8 @@ bool stepAlarm(Alarm& a, uint8_t level, bool clear) {
 
 void serviceHealthAlerts() {
   const int     b  = g_batt;
-  const int32_t vs = g_videoS;
-  const int     sd = g_storage;
+  const int32_t vs = effVideo();
+  const int     sd = effStorage();
   const int     hot = g_hot, cold = g_cold;
 
   bool fire = false;
@@ -676,7 +750,21 @@ void begin() {
   g_stackUp = true;
   g_state = IDLE;
   g_error[0] = '\0';
+  if (!g_havePeerAddr) loadPeer();
 }
+
+bool startIfPaired() {
+  loadPeer();
+  if (!g_havePeerAddr) return false;
+  begin();
+  // Arm auto-reconnect and backdate the last attempt, so service() starts
+  // the first connect on its very next call instead of 20 s from now.
+  g_autoReconnect = true;
+  g_lastAttempt = millis() - RECONNECT_INTERVAL_MS;
+  return true;
+}
+
+bool hasSavedCamera() { return g_havePeerAddr; }
 
 void end() {
   if (!g_stackUp) return;
@@ -714,7 +802,7 @@ void disconnect() {
 
 void forgetBonds() {
   disconnect();
-  g_havePeerAddr = false;
+  clearPeer();
   NimBLEDevice::deleteAllBonds();
   setError("bonds cleared");
 }
@@ -781,19 +869,18 @@ bool startRecording() { return write(g_chrCmd, TLV_SHUTTER_ON, sizeof(TLV_SHUTTE
 Rec recording() { return g_rec; }
 
 int     batteryPct()       { return g_batt; }
-int32_t videoSecondsLeft() { return g_videoS; }
-int     storageStatus()    { return g_storage; }
+int32_t videoSecondsLeft() { return effVideo(); }
+int     storageStatus()    { return effStorage(); }
 bool    overheating()      { return g_hot == 1; }
 bool    tooCold()          { return g_cold == 1; }
 
 const char* healthProblem() {
-  const int sd = g_storage;
+  const int sd = effStorage();   // BUSY is "not known yet", never a problem
   if (sd > 0) {
     switch (sd) {
       case 1:  return "CARD FULL";
       case 2:  return "NO CARD";
       case 3:  return "CARD ERROR";
-      case 4:  return "CARD BUSY";
       case 8:  return "CARD SWAPPED";
       default: return "CARD?";
     }
@@ -805,7 +892,7 @@ const char* healthProblem() {
 
 bool healthLow() {
   const int b = g_batt;
-  const int32_t vs = g_videoS;
+  const int32_t vs = effVideo();
   return (b >= 0 && b <= BATT_LOW) || (vs >= 0 && vs <= VID_LOW) || healthProblem()[0];
 }
 

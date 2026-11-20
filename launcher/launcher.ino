@@ -308,6 +308,12 @@ void setup() {
   // at init() and cannot be changed afterwards.
   blecore::setName(BLE_DEVICE_NAME);
 
+  // Reconnect to the saved camera at power-on, in the background. The power
+  // button is PMIC-wired and a double-press mid-game turns the device off;
+  // without this, nothing is tagged after it comes back until someone opens
+  // the GoPro app and presses connect.
+  gopro::startIfPaired();
+
   // Boot straight into the GoPro app rather than the launcher: pairing and
   // starting the camera is the first thing done at the rink, and opening the
   // app is what brings the BLE stack up. loop() performs the switch.

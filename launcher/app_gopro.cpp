@@ -178,6 +178,11 @@ void draw() {
         }
         break;
     }
+  } else if (gopro::autoReconnectEnabled()) {
+    // A camera we already know: no pairing mode needed, just a camera that is
+    // on and in range. Saying "pairing mode" here sends you to the wrong menu.
+    ui::text("reconnecting automatically", 210, 0x39C7, &fonts::Font2, 1);
+    ui::text("turn the camera on", 234, 0x39C7, &fonts::Font2, 1);
   } else {
     ui::text("put camera in", 210, 0x39C7, &fonts::Font2, 1);
     ui::text("pairing mode first", 234, 0x39C7, &fonts::Font2, 1);
@@ -295,7 +300,10 @@ void onLoop() {
 void onExit() {
   // Leave the link up ONLY if connected - the shot counter will want it. But
   // free the radio entirely if we never got anywhere.
-  if (!gopro::isReady()) gopro::end();
+  // ...unless auto-reconnect is armed (a saved camera at power-on, or a link
+  // that dropped): tearing the stack down here would silently stop it trying,
+  // and leaving this screen is exactly what you do next.
+  if (!gopro::isReady() && !gopro::autoReconnectEnabled()) gopro::end();
 }
 
 }  // namespace

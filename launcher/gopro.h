@@ -34,8 +34,16 @@ void begin();          // start the BLE stack
 void end();            // disconnect and stop the stack (frees the radio)
 
 void connect();        // async: scan, connect, bond, discover
-void disconnect();
-void forgetBonds();    // clears stored pairings; needed to re-pair a camera
+void disconnect();     // stops until next power-on; the saved camera is kept
+void forgetBonds();    // clears stored pairings AND the saved camera; needed to
+                       // pair a different camera
+
+// Call once from setup(). If a camera was saved by an earlier link, brings the
+// stack up and starts reconnecting to it in the background straight away -
+// whichever app is open. Returns false (and does nothing) if none is saved.
+// Once a camera is saved, connect attempts accept only that camera.
+bool startIfPaired();
+bool hasSavedCamera();
 
 State       state();
 const char* stateText();

@@ -232,7 +232,7 @@ wall-clock, so pauses between drills or between periods do not inflate the shot 
 | 5 | Export — Wi-Fi serving CSV, file index on port 80 | **done, verified: joins the LAN in `config.h` as a station** |
 | 5b | SoftAP export, for a rink with no usable Wi-Fi | not started |
 | 6 | Power tuning — measured runtime, dim/blank policy, verify a 90-minute session | not started |
-| 7 | GoPro hardening — camera battery + card space, tag-or-alert, auto-connect at boot, reconnect robustness + regression checklist. See "GoPro improvements — planned" | **item 1 (battery, time left, card, temperature) built 2026-11-20**; 7.1 logging to serial done; rest not started |
+| 7 | GoPro hardening — camera battery + card space, tag-or-alert, auto-connect at boot, reconnect robustness + regression checklist. See "GoPro improvements — planned" | **built 2026-11-20:** item 1 (battery, time left, card, temperature), item 3 (reconnect at power-on), 7.4 (saved camera only); 7.1 logging to serial; rest not started |
 
 The counter is worth using for a real practice before any of the rest. The things most likely to be
 wrong are the haptic vocabulary and whether the number is readable at a glance — only ice time will
@@ -341,13 +341,37 @@ unanswered already buzzes `BUZZ_ALERT` via `takeHilightFailEvent()`.)
   the row afterwards or write the result on a follow-up row. Changes the CSV format; does **not**
   touch `Persist`, so no `PERSIST_VERSION` bump.
 
-### 3. Reconnect to the paired camera at power-on
+### 3. Reconnect to the paired camera at power-on — BUILT 2026-11-20
 
-Today auto-reconnect turns on only after a successful link *in the current boot*, and the peer
-address is held in RAM only. After any power cycle — including an accidental double-press of the
-power button mid-game — nothing is tagged until someone opens the GoPro app and connects. Store
-the peer address in NVS on a successful link, clear it on `forgetBonds()`, and start the
-background connect from `setup()` when one is stored.
+Before, auto-reconnect turned on only after a successful link *in the current boot*, and the peer
+address was held in RAM only. After any power cycle, including an accidental double-press of the
+power button mid-game, nothing was tagged until someone opened the GoPro app and connected.
+
+**Built:**
+- **Saved camera.** NVS namespace `gopro` holds `addr`, `type` and `name`. It is written on a
+  successful link, only when something changed, and cleared by `forgetBonds()`.
+- **Connect at power-on.** `setup()` calls `gopro::startIfPaired()`. With a camera saved, this
+  brings the stack up and fires the first connect on the next `service()` call, whichever app is
+  open.
+- **The GoPro app no longer calls `end()` on exit while auto-reconnect is armed.** Leaving the
+  screen used to stop reconnect attempts silently, including after a mid-game drop.
+- **Not-connected screen.** It says "reconnecting automatically / turn the camera on" instead of
+  the pairing-mode instructions.
+- **Explicit disconnect.** "Left hold" (disconnect) still stops attempts until the next power-on.
+  "Right hold" (forget) is the only thing that drops the saved camera.
+
+**Verified on device:** a reboot with the camera on loaded the saved camera and linked by direct
+connect, with no button press. With the camera off, the device retried every 20 s, then linked on
+the next attempt after the camera came back.
+
+**Caught during testing:** for a moment after the camera powers on, it reports card **BUSY (4)** and
+**0 s** of video left. That buzzed a card alert and a "5 minutes left" alert on every camera
+power-on. BUSY now means "not known yet", and video time counts only while the card reports OK.
+See `lessons-learned.md`.
+
+**Open question:** while linked and idle, the camera battery fell about 0.6% a minute (65% to 57%
+in 13 min). That is faster than while recording earlier. It may be the 3 s keep-alive holding the
+camera awake, or the camera's own screen or Wi-Fi. Measure before a long warm-up depends on it.
 
 ### 4. Feel "camera not recording"
 
@@ -403,8 +427,9 @@ ways to get there:
    that camera's* bond (`NimBLEDevice::deleteBond(addr)`) and pair fresh once. The camera may
    still need to be in pairing mode for that attempt, but the device stops looping on a key that
    cannot work. Make `forgetBonds()` per-camera the same way.
-3. **Reconnect at power-on** — item 3 above. Persist the peer address in NVS.
-4. **Reconnect only to your own camera.** The scan path connects to *the first GoPro it hears*
+3. **Reconnect at power-on** — item 3 above. **Done 2026-11-20.**
+4. **Reconnect only to your own camera.** **Done 2026-11-20:** once a camera is saved, the scan
+   accepts only that address and logs any other GoPro as "not the saved camera". The scan path connects to *the first GoPro it hears*
    (FEA6 service or a "GoPro" name prefix). At a rink with other parents' GoPros that can be the
    wrong camera, the pair fails, and it looks exactly like this symptom. Once bonded, match the
    stored identity only; use the name match only when pairing a new camera.

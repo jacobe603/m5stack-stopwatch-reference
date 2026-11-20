@@ -239,6 +239,13 @@ It does not rotate, so a direct reconnect by address survives a camera reboot. T
 sessions still encrypted (`enc=1 bonded=1 keysize=16`) with the camera **not** in pairing mode.
 `gopro.cpp` logs all of this, plus the disconnect reason, to serial on every connect.
 
+The camera is saved in NVS (`gopro` namespace) and reconnected at power-on. Once one is saved, the
+scan path accepts only that address. See `shot-counter.md`, item 3.
+
+**Health values lie for a moment after the camera powers on.** The first registration reply after
+a camera power-on carried `33 = 4` (BUSY) and `35 = 0`. A moment later it carried `33 = 0` and
+`35 = 9467`. `gopro.cpp` therefore treats BUSY as unknown, and trusts 35 only while 33 is 0.
+
 ### Keep-alive
 
 The camera drops an idle BLE link. The documented keep-alive is a **write of setting 91 (`LED`)

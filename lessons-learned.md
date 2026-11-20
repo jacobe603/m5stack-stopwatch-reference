@@ -664,3 +664,20 @@ showed `GP N ... 2h38` the first time the line got longer.
 **Rule:** a filled-background text call owns its whole box, not just its glyphs. Draw neighbours
 after it, or keep them outside the box, and screenshot the worst case (longest label, widest
 number, paused).
+
+### A device that has just woken up reports nonsense for a moment
+
+Reconnect-at-power-on worked first time. The first time the camera itself was switched off and on,
+it buzzed two alerts, card and "5 minutes left", for a camera that was perfectly fine. Its first
+status reply after powering on said card **BUSY** and **0 s** of video left. A moment later it said
+OK and 2h37m. The alert logic believed the first answer, and every camera power-on in a game would
+have buzzed.
+
+Item 1 was tested by connecting to a camera that had been on for a while, so the startup values
+never came up. Item 3 made a camera powering on mid-session a normal event, and that is when they
+appeared.
+
+**Rule:** a remote device's first report after it boots is a transitional state, not a reading.
+Map the transitional codes (BUSY here) to "unknown". Gate dependent values on the state that makes
+them meaningful: video time means nothing until the card is OK. Before trusting an alert path,
+test it across the other side's reboot as well as your own.

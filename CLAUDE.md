@@ -114,8 +114,11 @@ without either tearing it down under the other. `blecore::setName()` must run be
 before the server starts, one owner for the server callbacks, the 31-byte advertisement) that
 each failed intermittently when violated.
 
-**Persistence is NVS via `Preferences`,** in two namespaces: `sys` (brightness) and
-`shotcnt` (a versioned `Persist` struct plus the active log path). The shot counter writes on
+**Persistence is NVS via `Preferences`,** in three namespaces:
+- `sys`: brightness, and `scadv` (the advanced shot counter toggle)
+- `shotcnt`: a versioned `Persist` struct plus the active log path
+- `gopro`: the saved camera's address and name. The device reconnects to it at power-on, and
+  `forgetBonds()` clears it. The shot counter writes on
 **every single event** — the power button is PMIC-wired, so there is no shutdown callback to save
 from. Changing `Persist` means bumping `PERSIST_VERSION`, which **discards any in-progress session**
 on the next boot; warn before flashing such a build.
