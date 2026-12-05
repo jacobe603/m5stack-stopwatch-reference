@@ -330,7 +330,11 @@ constexpr uint32_t HILIGHT_ACK_TIMEOUT_MS = 2000;   // per send
 // Gives up (REJECTED, with an alert) after HILIGHT_MAX_TRIES sends or
 // HILIGHT_GIVEUP_MS after the press, whichever comes first - a marker further
 // than that from the play is not worth having.
-constexpr uint32_t HILIGHT_SPACING_MS = 850;
+// 1000, not 850: on 2026-12-05 (CSV shots-20261205-1210, tag 5) a send 813 ms
+// after a CONFIRMED tag was refused, costing a retry and landing the marker
+// 1.29 s after the press. 812 ms had been accepted on 2026-11-20, so the
+// lockout sits right at ~0.8 s - keep clear of it.
+constexpr uint32_t HILIGHT_SPACING_MS = 1000;
 constexpr uint8_t  HILIGHT_MAX_TRIES  = 4;
 constexpr uint32_t HILIGHT_GIVEUP_MS  = 4000;
 
