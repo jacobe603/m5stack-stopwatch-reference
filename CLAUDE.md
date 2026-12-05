@@ -32,7 +32,22 @@ files listed at the bottom — read them lazily, when the task needs them.
 
 ```powershell
 $env:PATH = "C:\Program Files\Arduino CLI;$env:PATH"
+$env:ARDUINO_DIRECTORIES_USER = "C:\Apps\m5stack\arduino"   # local libraries - see below
 ```
+
+**Libraries come from `C:\Apps\m5stack\arduino\libraries`, not the OneDrive sketchbook** (since
+2026-12-05). The default sketchbook, `OneDrive\Documents\Arduino`, holds 67 libraries as OneDrive
+cloud files. Library detection preprocessed sources from all of them through OneDrive's sync
+layer plus Defender, at 6-13 s of CPU per file. A cold build had run for 20 minutes without
+reaching the compile step. The local folder holds only M5Unified 0.2.19, M5GFX 0.2.26 and
+NimBLE-Arduino 2.5.1, copied from the sketchbook. It is not in git; to recreate it, copy those
+three folders again. Without the env var a build still works, just slowly, against the OneDrive
+copies.
+
+**Adding or removing a file in `launcher/` forces a full rebuild.** `build.options.json` lists the
+sketch's files (`additionalFiles`), and any change there makes arduino-cli wipe `.build`. Edits to
+existing files rebuild incrementally. So does changing `ARDUINO_DIRECTORIES_USER`, which changes the
+libraries folder.
 
 | Task | Command |
 |---|---|
@@ -87,6 +102,11 @@ so a fresh clone builds and the Wi-Fi app just reports "not configured".
 ## Code architecture — `launcher/`
 
 One Arduino sketch: a shell, a shared services layer, and six apps.
+
+**The game session is shared** by the shot counter and the GoPro app (`shots.h`, implemented in
+`app_shotcounter.cpp`). The GoPro app alone is enough for a game: LEFT = SAVE and RIGHT = GOAL while
+recording, holding undoes, and both write the same CSV. See `shot-counter.md`, "The GoPro app logs
+the game too".
 
 **The app shell — `apps.h` + `launcher.ino`.** An app is a `struct App`: metadata plus three
 function pointers, `onEnter` / `onLoop` / `onExit`. No virtual dispatch, no dynamic allocation —

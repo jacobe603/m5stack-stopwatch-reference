@@ -24,6 +24,7 @@
 #include "apps.h"
 #include "ui.h"
 #include "gopro.h"
+#include "shots.h"
 #include "ble_core.h"
 #include "logfile.h"
 
@@ -320,6 +321,10 @@ void setup() {
   // GoPro app now (2026-12-05).
   gopro::bootLog();
 
+  // The game session is shared by the shot counter and the GoPro app, so it
+  // is loaded here rather than when one of them opens (shots.h).
+  shots::begin();
+
   // Boot straight into the GoPro app rather than the launcher: pairing and
   // starting the camera is the first thing done at the rink, and one press
   // there connects. loop() performs the switch.
@@ -336,6 +341,7 @@ void loop() {
   // so the link survives switching apps and the shot counter never has to
   // care about BLE plumbing.
   gopro::service();
+  shots::service();   // the camera's answer to each tag, as a CSV row - any app
   if (gopro::takeLinkLostEvent()) ui::buzz(ui::BUZZ_ALERT);
   // Camera battery, recording time, card or temperature just got worse. Felt
   // in any app, because the person counting shots is not reading the GoPro

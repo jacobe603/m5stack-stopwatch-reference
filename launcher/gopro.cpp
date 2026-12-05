@@ -312,36 +312,72 @@ volatile Ack      g_hiAck     = ACK_NONE;
 volatile uint8_t  g_hiStatus  = 0;
 volatile uint32_t g_hiOk      = 0;
 volatile bool     g_hiFailEvt = false;
-uint32_t          g_hiSentAt  = 0;
-constexpr uint32_t HILIGHT_ACK_TIMEOUT_MS = 2000;
+constexpr uint32_t HILIGHT_ACK_TIMEOUT_MS = 2000;   // per send
 
-// Per-tag tracking. Every HiLight sent joins `pend` in send order; each
-// HiLight answer resolves the OLDEST pending one, because the camera answers
-// in order. Tracked tags then wait in `res` for takeTagResult(). Touched from
-// the UI task (send, timeout, take) and the NimBLE task (answer, disconnect),
-// so every access is inside g_tagMux - never Serial or BLE calls in there.
-struct Pending { uint32_t id; uint32_t sentAt; bool tracked; };
-constexpr uint8_t TAGQ = 8;   // 8 tags inside the 2 s timeout is not a hockey game
+// --- HiLight pacing and retry ------------------------------------------------
+// The HERO11 refuses (status 1) a HiLight that arrives too soon after the last
+// one it RECEIVED, refused or not. Measured: 250 / 550 ms after a confirmed
+// tag -> refused, 812 / 1200 ms -> confirmed (2026-11-20); 708 ms after a
+// REFUSED one -> refused again, though 1014 ms after the last confirmed
+// (2026-12-05 CSV, tags 8-10). The window runs from the last attempt, ~0.75 s.
+//
+// Until 2026-12-05 a refused tag was dropped (as "covered" if within 1 s of a
+// confirmed one). Now every tag gets its own marker: a tag that comes too soon
+// WAITS in `g_out` and is sent once HILIGHT_SPACING_MS has passed since the
+// last attempt, and a refused one goes back to the front of the queue to be
+// tried again. The marker lands up to a second or so late during a scramble,
+// and the TAG row's sent_ms says exactly when the one that landed was sent.
+// Gives up (REJECTED, with an alert) after HILIGHT_MAX_TRIES sends or
+// HILIGHT_GIVEUP_MS after the press, whichever comes first - a marker further
+// than that from the play is not worth having.
+constexpr uint32_t HILIGHT_SPACING_MS = 850;
+constexpr uint8_t  HILIGHT_MAX_TRIES  = 4;
+constexpr uint32_t HILIGHT_GIVEUP_MS  = 4000;
+
+// Per-tag tracking. A tag waits in `out` until it may be sent, then joins
+// `pend` in send order; each HiLight answer resolves the OLDEST pending one,
+// because the camera answers in order. Tracked tags then wait in `res` for
+// takeTagResult(). Touched from the UI task (queue, send, timeout, take) and
+// the NimBLE task (answer, disconnect), so every access is inside g_tagMux -
+// never Serial or BLE calls in there.
+struct Pending {
+  uint32_t id;
+  uint32_t sentAt;      // this attempt; 0 while still queued
+  uint32_t pressedAt;   // the press - the give-up clock runs from here
+  uint8_t  tries;       // sends so far
+  bool     tracked;
+};
+constexpr uint8_t TAGQ = 8;   // 8 tags inside a few seconds is not a hockey game
 Pending   g_pend[TAGQ];
 uint8_t   g_pendHead = 0, g_pendN = 0;
+Pending   g_out[TAGQ];
+uint8_t   g_outHead = 0, g_outN = 0;
 TagResult g_res[TAGQ];
 uint8_t   g_resHead = 0, g_resN = 0;
 uint32_t  g_tagSeq = 0;
+uint32_t  g_lastAttemptAt = 0;
+bool      g_anyAttempt = false;
 portMUX_TYPE g_tagMux = portMUX_INITIALIZER_UNLOCKED;
 
-// The HERO11 refuses a HiLight that follows the last one it ACCEPTED too
-// closely, answering status 1. Measured 2026-11-20 from a session CSV: sent
-// 250 ms and 550 ms after a confirmed tag -> rejected; 812 ms and 1200 ms ->
-// confirmed. On a rebound the earlier marker is under a second away and
-// already lands on the play, so such a refusal is logged as COVERED and does
-// not alert - buzzing for it would teach the operator to ignore the alert.
-// Measured against the last CONFIRMED send time, not the last attempt: a
-// rejected tag does not restart the camera's window.
-constexpr uint32_t HILIGHT_COVER_MS = 1000;
-bool     g_haveConfirmed = false;
-uint32_t g_lastConfirmedSentAt = 0;
-
-// All four assume g_tagMux is held.
+// All of these assume g_tagMux is held.
+void outPushBack(const Pending& p) {
+  if (g_outN == TAGQ) return;               // cannot happen in practice
+  g_out[(g_outHead + g_outN) % TAGQ] = p;
+  g_outN++;
+}
+void outPushFront(const Pending& p) {       // a retry keeps its place in line
+  if (g_outN == TAGQ) return;
+  g_outHead = (g_outHead + TAGQ - 1) % TAGQ;
+  g_out[g_outHead] = p;
+  g_outN++;
+}
+bool outPopFront(Pending& o) {
+  if (!g_outN) return false;
+  o = g_out[g_outHead];
+  g_outHead = (g_outHead + 1) % TAGQ;
+  g_outN--;
+  return true;
+}
 void pendPush(const Pending& p) {
   if (g_pendN == TAGQ) {                    // cannot happen in practice; drop oldest
     g_pendHead = (g_pendHead + 1) % TAGQ;
@@ -360,21 +396,30 @@ bool pendPopOldest(Pending& out) {
 void pendDropNewest() {
   if (g_pendN) g_pendN--;
 }
+// A tag's FINAL answer: into the results queue (tracked tags), and into the
+// latest-ack state and confirmed count the GoPro screen shows. A failure
+// raises the one-shot fail event - the alert buzz. sentAt = the attempt that
+// produced this answer (for a tag that never left, the press).
 void resolve(const Pending& p, Ack a, uint8_t status) {
+  g_hiStatus = status;
+  g_hiAck = a;
+  if (a == ACK_OK) g_hiOk++;
+  else             g_hiFailEvt = true;
   if (!p.tracked) return;
   if (g_resN == TAGQ) {                     // nobody is reading; keep the newest
     g_resHead = (g_resHead + 1) % TAGQ;
     g_resN--;
   }
-  g_res[(g_resHead + g_resN) % TAGQ] = {p.id, a, status, p.sentAt};
+  g_res[(g_resHead + g_resN) % TAGQ] = {p.id, a, status, p.sentAt ? p.sentAt : p.pressedAt};
   g_resN++;
 }
 
-// The link went: every tag still waiting is never going to be answered.
+// The link went: every tag sent or still queued is never going to land.
 void timeoutAllPending() {
   portENTER_CRITICAL(&g_tagMux);
   Pending p;
   while (pendPopOldest(p)) resolve(p, ACK_TIMEOUT, 0);
+  while (outPopFront(p))   resolve(p, ACK_TIMEOUT, 0);
   portEXIT_CRITICAL(&g_tagMux);
 }
 
@@ -764,36 +809,28 @@ void handleCommandResp(const uint8_t* m, size_t n) {
     return;
   }
 
-  bool covered = false;
+  bool retrying = false;
   if (m[0] == CMD_TAG_HILIGHT) {
     portENTER_CRITICAL(&g_tagMux);
     Pending p;
     if (pendPopOldest(p)) {
       if (m[1] == 0) {
-        g_haveConfirmed = true;
-        g_lastConfirmedSentAt = p.sentAt;
         resolve(p, ACK_OK, 0);
+      } else if (p.tries < HILIGHT_MAX_TRIES && millis() - p.pressedAt < HILIGHT_GIVEUP_MS) {
+        // Refused - almost always "too soon". Back to the FRONT of the queue,
+        // so it keeps its place ahead of later presses; pump() resends it
+        // once the spacing allows. Still PENDING as far as anyone can tell.
+        p.sentAt = 0;
+        outPushFront(p);
+        retrying = true;
       } else {
-        covered = g_haveConfirmed && (p.sentAt - g_lastConfirmedSentAt) < HILIGHT_COVER_MS;
-        resolve(p, covered ? ACK_COVERED : ACK_REJECTED, m[1]);
+        resolve(p, ACK_REJECTED, m[1]);
       }
     }
     portEXIT_CRITICAL(&g_tagMux);
-    if (m[1] == 0) {
-      g_hiStatus = 0;
-      g_hiAck = ACK_OK;
-      g_hiOk++;
-    } else if (covered) {
-      g_hiStatus = m[1];
-      g_hiAck    = ACK_COVERED;   // no fail event: nothing was lost
-    } else {
-      g_hiStatus  = m[1];
-      g_hiAck     = ACK_REJECTED;
-      g_hiFailEvt = true;
-    }
   }
 
-  if (m[1] != 0 && !covered) {
+  if (m[1] != 0 && !retrying) {
     snprintf(g_error, sizeof(g_error), "cmd 0x%02X status %u", m[0], m[1]);
   } else {
     // A command that worked also proves the link is fine, so an older error is
@@ -1536,38 +1573,58 @@ const char* stateText() {
   return "?";
 }
 
-bool hilight(uint32_t* tagId, uint32_t* sentMs) {
-  // Queued BEFORE the write, for the same reason PENDING is stamped first
-  // below: the answer can arrive before writeValue() returns.
+// Send the next queued HiLight if the camera will take it now: one per call,
+// at most one per HILIGHT_SPACING_MS since the last attempt (see "HiLight
+// pacing and retry"). Loop task only - write() blocks for a BLE round trip.
+static void pumpHilights() {
+  if (g_state != READY) return;
+  const uint32_t now = millis();
+  Pending p;
   portENTER_CRITICAL(&g_tagMux);
-  const uint32_t id = ++g_tagSeq;
-  const uint32_t sentAt = millis();
-  pendPush({id, sentAt, tagId != nullptr});
+  // Too old to be worth a marker: give up on it without sending.
+  while (g_outN && now - g_out[g_outHead].pressedAt >= HILIGHT_GIVEUP_MS) {
+    outPopFront(p);
+    resolve(p, p.tries ? ACK_REJECTED : ACK_TIMEOUT, p.tries ? 1 : 0);
+  }
+  const bool go = g_outN && (!g_anyAttempt || now - g_lastAttemptAt >= HILIGHT_SPACING_MS);
+  if (go) {
+    outPopFront(p);
+    p.sentAt = now;
+    p.tries++;
+    // Into `pend` BEFORE the write: the answer can arrive before
+    // writeValue() returns (the NimBLE host task outranks this one).
+    pendPush(p);
+    g_lastAttemptAt = now;
+    g_anyAttempt = true;
+  }
   portEXIT_CRITICAL(&g_tagMux);
-  if (tagId) *tagId = id;
-  if (sentMs) *sentMs = sentAt;
-
-  // PENDING is stamped BEFORE the write, not after. write() is a blocking
-  // write-with-response, and the NimBLE host task runs at a higher priority
-  // than this one - it can deliver the camera's command response, setting
-  // ACK_OK, before writeValue() has even returned. Stamping PENDING afterwards
-  // would overwrite that answer with "still waiting", and two seconds later
-  // service() would time out a tag the camera had already confirmed and buzz
-  // an alert for it.
-  g_hiStatus = 0;
-  g_hiAck    = ACK_PENDING;
-  g_hiSentAt = millis();
+  if (!go) return;
+  if (p.tries > 1) linkLog("hilight %lu: retry %u", (unsigned long)p.id, (unsigned)p.tries);
 
   if (!write(g_chrCmd, TLV_HILIGHT, sizeof(TLV_HILIGHT))) {
-    // Never left the device, so no answer will come for it. The caller sees
-    // false and records that itself; no TAG result is produced.
+    // Never left the device, so no answer will come for this attempt.
     portENTER_CRITICAL(&g_tagMux);
     pendDropNewest();
+    resolve(p, ACK_TIMEOUT, 0);
     portEXIT_CRITICAL(&g_tagMux);
-    g_hiAck = ACK_TIMEOUT;      // never even left the device
-    g_hiFailEvt = true;
-    return false;
   }
+}
+
+bool hilight(uint32_t* tagId, uint32_t* sentMs) {
+  if (g_state != READY || !g_chrCmd) return false;   // nothing queued
+  const uint32_t now = millis();
+  portENTER_CRITICAL(&g_tagMux);
+  const uint32_t id = ++g_tagSeq;
+  outPushBack({id, 0, now, 0, tagId != nullptr});
+  portEXIT_CRITICAL(&g_tagMux);
+  if (tagId) *tagId = id;
+  if (sentMs) *sentMs = now;   // the PRESS; the TAG row carries the send that landed
+
+  // PENDING until the tag's final answer. Stamped here, before any write, so
+  // a fast answer can never be overwritten by a late "still waiting".
+  g_hiStatus = 0;
+  g_hiAck    = ACK_PENDING;
+  pumpHilights();   // sends now unless the camera's spacing says wait
   return true;
 }
 
@@ -1637,15 +1694,11 @@ void service() {
   flushLog();   // first, and whatever the link is doing - see "Link log"
   if (!g_stackUp || g_taskBusy) return;
 
+  pumpHilights();   // queued / retried tags go out as the spacing allows
+
   // A HiLight the camera never answered is a lost tag, and silence is exactly
-  // what it looks like from here - so it has to be turned into a result.
-  if (g_hiAck == ACK_PENDING && millis() - g_hiSentAt > HILIGHT_ACK_TIMEOUT_MS) {
-    g_hiStatus = 0;               // silence, not a refusal
-    g_hiAck = ACK_TIMEOUT;
-    g_hiFailEvt = true;
-  }
-  // The same, per tag. Only the oldest can have expired first, since they
-  // were queued in send order.
+  // what it looks like from here - so it has to be turned into a result. Only
+  // the oldest can have expired first, since they were sent in order.
   {
     const uint32_t now = millis();
     portENTER_CRITICAL(&g_tagMux);

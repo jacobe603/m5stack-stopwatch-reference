@@ -94,9 +94,12 @@ bool        isReady();
 // this file. For HiLight, wait for hilightAck() below.
 // Tag the current moment - the one that matters here. Pass tagId to have THIS
 // tag's answer reported by takeTagResult(); it receives a fresh id (never 0).
-// sentMs receives millis() at the moment the tag was queued - the same instant
-// the camera's marker lands on, give or take the BLE latency. The session CSV
-// logs it so video software can match tag GAPS to HiLight gaps (shot-counter.md).
+// sentMs receives millis() at the PRESS. The tag is QUEUED: it goes out now,
+// or - if the camera's ~0.75 s lockout since the last HiLight would refuse it
+// - as soon as that has passed, and a refused tag is retried (gopro.cpp,
+// "HiLight pacing and retry"). So every tag gets its own marker, up to a few
+// seconds late in a scramble; TagResult::sentMs says when the one that landed
+// was sent. Returns false only when the link is not READY (nothing queued).
 bool hilight(uint32_t* tagId = nullptr, uint32_t* sentMs = nullptr);
 
 // This power-on's number (NVS, counted by bootLog()). millis() restarts on
@@ -117,8 +120,8 @@ enum Ack : uint8_t {
   ACK_OK,        // the camera accepted it
   ACK_REJECTED,  // the camera answered with a non-zero status
   ACK_TIMEOUT,   // no answer at all - link is up but the camera is not talking
-  ACK_COVERED,   // rejected as too soon after a CONFIRMED tag; that tag already
-                 // marks this moment, so it is not a lost tag and does not alert
+  ACK_COVERED,   // NO LONGER PRODUCED (2026-12-05): refusals are retried now.
+                 // Kept so old readers of the enum still compile.
 };
 Ack     hilightAck();
 uint8_t hilightAckStatus();   // the camera's status byte when ACK_REJECTED
@@ -138,13 +141,15 @@ bool takeHilightFailEvent();
 // hilightAck(), which only knows about the latest tag, this cannot confuse two
 // quick shots: the camera answers commands in the order they were sent, so
 // each answer is matched to the oldest tag still waiting. result is ACK_OK,
-// ACK_REJECTED (status = the camera's byte) or ACK_TIMEOUT (no answer within
-// 2 s, or the link dropped first). Returns false when nothing is waiting.
+// ACK_REJECTED (refused on every retry; status = the camera's byte) or
+// ACK_TIMEOUT (no answer within 2 s of a send, never sent in time, or the link
+// dropped first). Returns false when nothing is waiting.
 struct TagResult {
   uint32_t id;
   Ack      result;
   uint8_t  status;
-  uint32_t sentMs;   // millis() when it was sent - same value hilight() returned
+  uint32_t sentMs;   // millis() of the send that produced this answer - where
+                     // the marker sits. Differs from the press when it waited.
 };
 bool takeTagResult(TagResult& out);
 

@@ -1,48 +1,50 @@
-// GoPro BLE remote.
+// GoPro remote AND game logger - one app for the whole workflow.
 //
-// The point of this app is HiLight tagging: press a button, and the current
-// moment is marked in the recording so it can be found instantly afterwards.
-// Applied to hockey, that means every shot the goalie faces becomes a
-// navigable marker in the video instead of something you scrub for.
-//
-// This screen is the standalone proof that pairing and commands work. Once it
-// is trusted, the shot counter calls gopro::hilight() directly on save/goal
-// and this app becomes the place you pair and check the link.
+// Every shot the goalie faces becomes a HiLight in the recording, and the
+// session CSV says which ones were goals. Since 2026-12-05 this screen counts
+// on its own (user: "I just want to use the one app for the full workflow"):
+// the two buttons log a SAVE or a GOAL for your goalie through the same
+// session as the shot counter (shots.h) - same counts, same CSV, same undo.
+// The shot counter is still there for the opponent's goalie, possession and
+// a big number to read.
 //
 // Controls:
-//   EITHER click, not linked -> connect. The device does not connect at
-//                 power-on (that woke a powered-off camera every time), so this
-//                 press is how every period starts.
-//   BtnA click -> HiLight tag
-//   BtnB click -> HiLight tag while the camera is recording, otherwise START
-//   BtnA hold  -> disconnect
-//   BtnB hold  -> forget bonds (needed before re-pairing a camera)
-//   Both held  -> exit to launcher
+//   Not connected this power-on:
+//     either click -> connect. The device does not connect at power-on (that
+//                     woke a powered-off camera every time), so this press is
+//                     how every period starts.
+//     RIGHT hold   -> forget the camera (needed before pairing a different one)
+//   Connected, camera NOT recording:
+//     either click -> START recording
+//   Camera recording:
+//     LEFT click   -> SAVE  (counted, HiLighted, logged)
+//     RIGHT click  -> GOAL  (counted, HiLighted, logged)
+//   Connected, or link dropped mid-game:
+//     LEFT hold    -> undo the last save
+//     RIGHT hold   -> undo the last goal
+//   Touch held 2 s, camera not recording -> NEW GAME (counts to 0, next shot
+//                     opens a new CSV; the old one stays)
+//   Both held      -> exit to launcher
 //
-// ONCE THE CAMERA IS ROLLING, EITHER BUTTON TAGS. Tagging is the thing you do
-// under pressure, without looking, with a puck coming at you - so it must not
-// depend on picking the right button. The only moment the two buttons differ
-// is before recording starts, which is the one moment you are not busy.
+// A LINK THAT DROPS MID-GAME KEEPS COUNTING. Once a link has existed this
+// power-on, a click is a shot even while the device reconnects: the shot is
+// logged "no-link" with the alert buzz, so it is never lost and never mistaken
+// for a tagged one. Turning a click into "connect" there would silently drop
+// the shot.
+//
+// Undo replaced "LEFT hold = disconnect". Switching the camera off ends the
+// link and stops auto-reconnect (gopro.cpp, 0x213), which is what disconnect
+// was for.
 //
 // WHY THERE IS NO STOP. This screen used to toggle recording from a local
-// flag that was never synced with the camera: it was not reset on entry and
-// survived link drops, so whenever it disagreed with reality - because the
-// camera had been started on its own shutter button, say - a tap sent STOP.
-// Losing a period of video to a mis-tap is not a fair trade for the
-// convenience of stopping from your wrist, so the device can now only ever
-// start. Stop on the camera.
+// flag that was never synced with the camera, and a tap sent STOP whenever
+// that flag disagreed with reality. Losing a period of video to a mis-tap is
+// not a fair trade, so the device can only ever start. Stop on the camera.
 //
-// CONFIRMATION COMES FROM THE CAMERA. Tapping used to buzz immediately on
-// writeValue() returning true, which proves only that the BLE stack accepted
-// the bytes - the camera can and does ignore commands. The buzz and the rim
-// flash now wait for the camera's own command response (tens of ms), so what
-// you feel means "the camera took the tag", not "we sent something". A tag
-// that is rejected or unanswered buzzes BUZZ_ALERT instead, and the confirmed
-// count on screen is the number to compare against the tags in the footage.
-//
-// The screen also no longer guesses. It registers for the camera's ENCODING
-// status and shows what the CAMERA reports; when the camera has not said
-// anything yet it says so, rather than showing a red REC it cannot vouch for.
+// CONFIRMATION COMES FROM THE CAMERA. A save or goal buzzes on the press (the
+// count is safe in NVS by then). Whether the HiLight landed is the camera's
+// answer: a tag it refused on every retry, or never answered, buzzes
+// BUZZ_ALERT and says so on screen.
 //
 // To pair, the camera must be in pairing mode:
 //   HERO11: Preferences -> Connections -> Connect Device -> Quik App
@@ -51,6 +53,7 @@
 #include "apps.h"
 #include "ui.h"
 #include "gopro.h"
+#include "shots.h"
 
 namespace {
 
@@ -63,16 +66,14 @@ uint32_t g_toastUntil = 0;
 // rather than what we think happened. 0 = nothing sent this session.
 uint32_t g_startSentAt = 0;
 
-// Edge detection on the CONFIRMED COUNT, not on the ack state. Tapping twice
-// quickly goes PENDING -> OK -> PENDING -> OK, and a state-based edge can miss
-// the middle of that entirely if a poll lands between the two - two tags, one
-// buzz. Counting what the camera confirmed cannot miss one.
+// Edge detection on the CONFIRMED COUNT, not on the ack state. Two quick tags
+// go PENDING -> OK -> PENDING -> OK, and a state-based edge can miss the middle.
 uint32_t g_lastOk = 0;
 
-// One implementation, two callers - the whole point of the change is that the
-// buttons cannot diverge in behaviour.
-void tagHilight();
-void pollHilightAck();
+// Touch-and-hold for NEW GAME.
+constexpr uint32_t NEW_GAME_HOLD_MS = 2000;
+uint32_t g_touchStart = 0;
+bool     g_touchFired = false;
 
 void toast(const char* s) {
   snprintf(g_toast, sizeof(g_toast), "%s", s);
@@ -80,17 +81,18 @@ void toast(const char* s) {
   g_dirty = true;
 }
 
-// Send only. The feedback happens in pollHilightAck() when the camera answers,
-// because feedback before the answer would be a claim we cannot support.
-void tagHilight() {
-  if (!gopro::hilight()) {
-    toast("send failed");
-    ui::buzz(ui::BUZZ_LONG);
-  }
-  g_dirty = true;
+// A game is under way once a link has existed this power-on: connected now,
+// or reconnecting by itself after a drop. From then on, clicks are shots.
+bool inGame() {
+  return gopro::isReady() || gopro::autoReconnectEnabled();
 }
 
-// Turn the camera's answers into haptics and flashes - one per answer.
+bool recording() {
+  return gopro::isReady() && gopro::recording() == gopro::REC_ACTIVE;
+}
+
+// The camera's answers, as feedback. The save/goal buzz already happened on
+// the press; this adds what the camera said.
 void pollHilightAck() {
   const uint32_t ok = gopro::hilightsConfirmed();
   if (ok != g_lastOk) {
@@ -98,7 +100,6 @@ void pollHilightAck() {
     g_lastOk = ok;
     if (gained) {
       toast("HILIGHT OK");
-      ui::buzz(ui::BUZZ_TICK);
       ui::flash(ui::COL_ACCENT);
     }
   }
@@ -106,19 +107,29 @@ void pollHilightAck() {
   // Consuming the event here is also what stops the launcher turning the same
   // failure into a second alert buzz - this screen already explains it.
   if (gopro::takeHilightFailEvent()) {
-    // Check the status byte, not the ack state: a second tag sent in the
-    // meantime has already moved the state on, but the byte is still the
-    // reason this one failed.
     if (gopro::hilightAckStatus() != 0) {
       char msg[32];
-      snprintf(msg, sizeof(msg), "REJECTED (%u)", (unsigned)gopro::hilightAckStatus());
+      snprintf(msg, sizeof(msg), "NO HILIGHT (%u)", (unsigned)gopro::hilightAckStatus());
       toast(msg);
     } else {
-      toast("NO REPLY");
+      toast("NO HILIGHT - NO REPLY");
     }
     ui::buzz(ui::BUZZ_ALERT);
     ui::flash(ui::COL_GOAL);
   }
+}
+
+void drawCounts(int y) {
+  char sv[16], ga[16];
+  snprintf(sv, sizeof(sv), "SV %u", (unsigned)shots::saves());
+  snprintf(ga, sizeof(ga), "GA %u", (unsigned)shots::goals());
+  M5.Display.setFont(&fonts::Font4);
+  M5.Display.setTextSize(1);
+  M5.Display.setTextDatum(middle_center);
+  M5.Display.setTextColor(ui::COL_SAVE, ui::COL_BG);
+  M5.Display.drawString(sv, ui::CX - 64, y);
+  M5.Display.setTextColor(ui::COL_GOAL, ui::COL_BG);
+  M5.Display.drawString(ga, ui::CX + 64, y);
 }
 
 void draw() {
@@ -140,8 +151,8 @@ void draw() {
     ui::text(gopro::peerName(), 158, ui::COL_DIM, &fonts::Font2, 1);
   }
 
-  // Camera health, spelled out - this is the screen you look at before the
-  // game, so it can afford words the shot counter's GP line cannot.
+  // Camera health, spelled out. Font4 and white: read at arm's length in a
+  // rink, Font2 grey was too small to see (user, 2026-12-05).
   if (st == gopro::READY) {
     char h[48];
     int n = 0;
@@ -155,15 +166,13 @@ void draw() {
     } else {
       n += snprintf(h + n, sizeof(h) - n, "   --h--m LEFT");
     }
-    // Font4 and white, not Font2 grey: read at arm's length in a rink, this was
-    // too small to see (user, 2026-12-05).
     ui::text(h, 184, gopro::healthLow() ? ui::COL_WARN : ui::COL_TEXT, &fonts::Font4, 1);
   }
 
+  bool showCounts = inGame();
   if (st == gopro::READY) {
     // Recording state is the thing you most need to confirm at a glance - so
-    // it must be the camera's answer or an admission that we have none. Font4
-    // rather than Font7: the 7-segment font has no letters in it.
+    // it must be the camera's answer or an admission that we have none.
     switch (gopro::recording()) {
       case gopro::REC_ACTIVE:
         ui::text("REC", 232, ui::COL_GOAL, &fonts::Font4, 2);
@@ -177,50 +186,46 @@ void draw() {
           char sent[32];
           snprintf(sent, sizeof(sent), "START sent %us ago",
                    (unsigned)((millis() - g_startSentAt) / 1000));
-          ui::text(sent, 256, ui::COL_DIM, &fonts::Font2, 1);
+          ui::text(sent, 252, ui::COL_DIM, &fonts::Font2, 1);
         } else {
-          ui::text("camera has not reported", 256, ui::COL_DIM, &fonts::Font2, 1);
+          ui::text("camera has not reported", 252, ui::COL_DIM, &fonts::Font2, 1);
         }
         break;
     }
   } else if (gopro::needsPairing()) {
-    // Not a range or power problem - the camera refused our key, so retrying
-    // as-is will never work. The fix is on the camera; once it is in pairing
-    // mode the background reconnect pairs fresh on its next attempt.
-    // Pairing mode, NOT Reset Connections: that also unpairs the phone, and
-    // pairing mode is enough for the next attempt to pair fresh.
+    // The camera refused our key; retrying as-is will never work. Pairing
+    // mode, NOT Reset Connections (that also unpairs the phone).
     ui::text("camera is refusing this device", 210, ui::COL_WARN, &fonts::Font2, 1);
     ui::text("put camera in pairing mode", 234, 0x39C7, &fonts::Font2, 1);
     ui::text("Connections >", 262, 0x39C7, &fonts::Font2, 1);
     ui::text("Connect Device", 284, 0x39C7, &fonts::Font2, 1);
+    showCounts = false;   // no room, and the pairing steps matter more
   } else if (gopro::hasSavedCamera() && !gopro::autoReconnectEnabled() &&
              st != gopro::SCANNING && st != gopro::CONNECTING && st != gopro::SECURING) {
-    // Known camera, not connected this power-on (or disconnected by hand).
-    // Nothing happens until a button is pressed: connecting wakes the camera.
+    // Known camera, not connected this power-on. Nothing happens until a
+    // button is pressed: connecting wakes the camera.
     ui::text("turn the camera on, then", 210, 0x39C7, &fonts::Font2, 1);
     ui::text("press a button to connect", 234, 0x39C7, &fonts::Font2, 1);
+    showCounts = shots::saves() + shots::goals() > 0;   // the game so far
   } else if (gopro::autoReconnectEnabled()) {
-    // A camera we already know: no pairing mode needed, just a camera that is
-    // on and in range. Saying "pairing mode" here sends you to the wrong menu.
-    ui::text("reconnecting automatically", 210, 0x39C7, &fonts::Font2, 1);
-    ui::text("turn the camera on", 234, 0x39C7, &fonts::Font2, 1);
+    // Mid-game drop. Presses still count - say so, or nobody will trust it.
+    ui::text("reconnecting automatically", 210, ui::COL_WARN, &fonts::Font2, 1);
+    ui::text("shots still count (no HiLight)", 234, 0x39C7, &fonts::Font2, 1);
   } else {
     ui::text("put camera in", 210, 0x39C7, &fonts::Font2, 1);
     ui::text("pairing mode first", 234, 0x39C7, &fonts::Font2, 1);
     ui::text("Connections >", 262, 0x39C7, &fonts::Font2, 1);
     ui::text("Connect Device", 284, 0x39C7, &fonts::Font2, 1);
+    showCounts = false;
   }
 
-  // The count of tags the CAMERA confirmed on this link. This is the number to
-  // check against the footage - if the camera shows fewer, it deduped them and
-  // the device is not at fault.
-  if (st == gopro::READY) {
-    char tags[24];
-    snprintf(tags, sizeof(tags), "TAGS %u", (unsigned)gopro::hilightsConfirmed());
-    ui::text(tags, 288, ui::COL_ACCENT, &fonts::Font4, 1);
-    if (gopro::hilightAck() == gopro::ACK_PENDING) {
-      ui::text("waiting for camera", 314, ui::COL_DIM, &fonts::Font2, 1);
-    }
+  if (showCounts) drawCounts(288);
+
+  // One small status line: tags still in flight, or how to start a new game.
+  if (st == gopro::READY && gopro::hilightAck() == gopro::ACK_PENDING) {
+    ui::text("waiting for camera", 314, ui::COL_DIM, &fonts::Font2, 1);
+  } else if (!recording() && showCounts) {
+    ui::text("hold screen 2 s = new game", 314, 0x39C7, &fonts::Font2, 1);
   }
 
   if (g_toastUntil && millis() < g_toastUntil) {
@@ -231,12 +236,10 @@ void draw() {
     ui::text(gopro::healthProblem(), 342, ui::COL_WARN, &fonts::Font4, 1);
   }
 
-  if (st == gopro::READY) {
-    if (gopro::recording() == gopro::REC_ACTIVE) {
-      ui::buttonHints("LEFT HILIGHT", "RIGHT HILIGHT", 372);   // either one tags
-    } else {
-      ui::buttonHints("LEFT HILIGHT", "RIGHT START", 372);
-    }
+  if (recording() || (inGame() && st != gopro::READY)) {
+    ui::buttonHints("LEFT SAVE / HOLD UNDO", "RIGHT GOAL / HOLD UNDO", 372);
+  } else if (st == gopro::READY) {
+    ui::buttonHints("LEFT START", "RIGHT START", 372);
   } else {
     ui::buttonHints("LEFT CONNECT", "RIGHT CONNECT / HOLD FORGET", 372);
   }
@@ -246,6 +249,38 @@ void draw() {
   M5.Display.endWrite();
 }
 
+void startCamera() {
+  // Start only - if the camera's state is merely unknown we still send START,
+  // because sending it twice is harmless and never sending it loses the
+  // recording.
+  if (gopro::startRecording()) {
+    g_startSentAt = millis();
+    toast("START SENT");
+    ui::buzz(ui::BUZZ_DOUBLE);
+  } else {
+    toast("send failed");
+    ui::buzz(ui::BUZZ_LONG);
+  }
+}
+
+void serviceNewGameTouch() {
+  if (!M5.Touch.getCount()) {
+    g_touchStart = 0;
+    g_touchFired = false;
+    return;
+  }
+  const auto t = M5.Touch.getDetail(0);
+  if (!t.isPressed()) return;
+  if (!g_touchStart) { g_touchStart = millis(); return; }
+  // Never while the camera is rolling: a resting palm mid-game must not be
+  // able to zero the count.
+  if (g_touchFired || recording() || millis() - g_touchStart < NEW_GAME_HOLD_MS) return;
+  g_touchFired = true;
+  shots::newSession();
+  toast("NEW GAME");
+  ui::buzz(ui::BUZZ_RAMP);
+}
+
 void onEnter() {
   gopro::begin();
   g_dirty = true;
@@ -253,6 +288,8 @@ void onEnter() {
   g_toastUntil = 0;
   g_startSentAt = 0;   // never carry a claim across a visit to another app
   g_lastOk = gopro::hilightsConfirmed();   // do not re-announce older tags
+  g_touchStart = 0;
+  g_touchFired = false;
 }
 
 void onLoop() {
@@ -262,55 +299,40 @@ void onLoop() {
   const gopro::State st = gopro::state();
   const bool busy = (st == gopro::SCANNING || st == gopro::CONNECTING ||
                      st == gopro::SECURING);
+  const bool aClick = M5.BtnA.wasClicked();
+  const bool bClick = M5.BtnB.wasClicked();
 
-  if (!busy) {
-    if (st != gopro::READY) {
-      // Not linked: EITHER button connects. One press, whichever is under the
-      // thumb - this is how every period starts now.
-      if (M5.BtnA.wasClicked() || M5.BtnB.wasClicked()) {
-        gopro::connect();
-        ui::buzz(ui::BUZZ_TICK);
-        g_dirty = true;
-      }
-    } else if (M5.BtnA.wasClicked()) {
-      tagHilight();
-    }
+  if (recording() || (inGame() && st != gopro::READY)) {
+    // Counting - including while a dropped link reconnects (busy or not):
+    // the shot is logged "no-link" and buzzes the alert, never lost.
+    if (aClick) shots::record(false);
+    if (bClick) shots::record(true);
+    if (aClick || bClick) g_dirty = true;
+  } else if (st == gopro::READY) {
+    if (aClick || bClick) { startCamera(); g_dirty = true; }
+  } else if (!busy && (aClick || bClick)) {
+    // Not connected this power-on: either button connects.
+    gopro::connect();
+    ui::buzz(ui::BUZZ_TICK);
+    g_dirty = true;
+  }
 
-    if (M5.BtnB.wasClicked() && st == gopro::READY) {
-      // While the camera is rolling this button IS the HiLight button, same as
-      // the left one. There is nothing else worth doing to a running camera
-      // from here, and a wrong guess about which button to press costs a tag.
-      //
-      // Before that, it starts. Start only - if the camera's state is merely
-      // unknown we still send START, because sending it twice is harmless and
-      // never sending it loses the recording.
-      if (gopro::recording() == gopro::REC_ACTIVE) {
-        tagHilight();
-      } else if (gopro::startRecording()) {
-        g_startSentAt = millis();
-        toast("START SENT");
-        ui::buzz(ui::BUZZ_DOUBLE);
-      } else {
-        toast("send failed");
-        ui::buzz(ui::BUZZ_LONG);
-      }
-      g_dirty = true;
-    }
-
-    // Gated on the exit chord - see apps.h.
-    if (!navChordActive()) {
-      if (M5.BtnA.wasHold()) {
-        gopro::disconnect();
-        toast("disconnected");
-        ui::buzz(ui::BUZZ_LONG);
-      }
-      if (M5.BtnB.wasHold() && st != gopro::READY) {
-        gopro::forgetBonds();
-        toast("bonds cleared");
-        ui::buzz(ui::BUZZ_LONG);
-      }
+  // Holds. Gated on the exit chord - see apps.h.
+  if (!navChordActive()) {
+    const bool aHold = M5.BtnA.wasHold();
+    const bool bHold = M5.BtnB.wasHold();
+    if (inGame()) {
+      // undo() buzzes LONG either way; only claim a removal that happened.
+      if (aHold) { const bool any = shots::saves() > 0; shots::undo(false); if (any) toast("SAVE REMOVED"); }
+      if (bHold) { const bool any = shots::goals() > 0; shots::undo(true);  if (any) toast("GOAL REMOVED"); }
+    } else if (bHold && !busy) {
+      gopro::forgetBonds();
+      toast("camera forgotten");
+      ui::buzz(ui::BUZZ_LONG);
     }
   }
+
+  serviceNewGameTouch();
 
   // 4 Hz: fast enough to track connection state changes driven by the worker
   // task, slow enough not to spend the session flushing the framebuffer.
@@ -322,11 +344,9 @@ void onLoop() {
 }
 
 void onExit() {
-  // Leave the link up ONLY if connected - the shot counter will want it. But
-  // free the radio entirely if we never got anywhere.
-  // ...unless auto-reconnect is armed (a saved camera at power-on, or a link
-  // that dropped): tearing the stack down here would silently stop it trying,
-  // and leaving this screen is exactly what you do next.
+  // Leave the link up if connected - the shot counter will want it - and keep
+  // the stack up while auto-reconnect is armed. Free the radio only if we
+  // never got anywhere.
   if (!gopro::isReady() && !gopro::autoReconnectEnabled()) gopro::end();
 }
 
@@ -334,7 +354,7 @@ void onExit() {
 
 const App APP_GOPRO = {
   "GOPRO",
-  "hilight / start rec",
+  "saves / goals / hilight",
   ui::COL_ACCENT,
   onEnter,
   onLoop,

@@ -59,6 +59,7 @@
 #include "ui.h"
 #include "gopro.h"
 #include "logfile.h"
+#include "shots.h"
 #include <Preferences.h>
 
 namespace {
@@ -113,6 +114,15 @@ uint32_t g_runStart  = 0;
 
 bool     g_prompt = false;
 bool     g_dirty  = true;
+// Loaded from NVS once per boot, by shots::begin() - the session is shared
+// with the GoPro app, so it must not be re-read (and its running clock reset)
+// every time this screen opens.
+bool     g_loaded = false;
+// Something was done to the session this boot (a shot, an undo, or the
+// resume/new question answered). The question is only for a session carried
+// over from before a power-off, asked once - not on every visit to this
+// screen in the middle of a game being logged from the GoPro app.
+bool     g_sessionTouched = false;
 uint32_t g_lastClockDraw = 0;
 
 int8_t   g_pendingTeam  = -1;
@@ -177,6 +187,8 @@ void load() {
   g_running = false;
 }
 
+void forgetRecent();   // below, with the recent-shot list
+
 void resetSession() {
   g_st = Persist{};
   g_st.version = PERSIST_VERSION;
@@ -187,6 +199,8 @@ void resetSession() {
   g_logPath[0] = '\0';
   prefs.clear();
   save();
+  g_sessionTouched = true;
+  forgetRecent();   // undo must never reach into the previous game's shots
 }
 
 // --- Session log -----------------------------------------------------------
@@ -239,6 +253,11 @@ constexpr uint8_t RECENT_N = 16;
 RecentShot g_recent[RECENT_N];
 uint8_t    g_recentNext = 0, g_recentN = 0;
 
+void forgetRecent() {
+  g_recentN = 0;
+  g_recentNext = 0;
+}
+
 void rememberShot(const RecentShot& s) {
   g_recent[g_recentNext] = s;
   g_recentNext = (g_recentNext + 1) % RECENT_N;
@@ -282,10 +301,11 @@ void ensureRunning() {
   }
 }
 
-void addEvent(uint8_t type) {
+void addEvent(uint8_t team, uint8_t type) {
+  g_sessionTouched = true;
   ensureRunning();
-  if (type == EV_SAVE) g_st.saves[g_team]++; else g_st.goals[g_team]++;
-  logEvent(g_team, type);
+  if (type == EV_SAVE) g_st.saves[team]++; else g_st.goals[team]++;
+  logEvent(team, type);
   save();
 
   // Mark the moment in the GoPro recording. Every shot gets a tag, so the
@@ -323,9 +343,9 @@ void addEvent(uint8_t type) {
   // FATFS write is the slowest thing on this path.
   Serial.printf("[shots] %s tag %lu %s%s\n", type == EV_SAVE ? "SAVE" : "GOAL",
                 (unsigned long)tagId, tag[0] ? tag : "(no camera)", untagged ? " ALERT" : "");
-  logRow(type == EV_SAVE ? "SAVE" : "GOAL", teamName(g_team),
-         g_st.saves[g_team], g_st.goals[g_team], tagId, tag, sentMs, shotName(type));
-  rememberShot({tagId, sentMs, type, g_team, false});
+  logRow(type == EV_SAVE ? "SAVE" : "GOAL", teamName(team),
+         g_st.saves[team], g_st.goals[team], tagId, tag, sentMs, shotName(type));
+  rememberShot({tagId, sentMs, type, team, false});
 
   ui::buzz(untagged ? ui::BUZZ_ALERT
                     : (type == EV_SAVE ? ui::BUZZ_TICK : ui::BUZZ_DOUBLE));
@@ -364,18 +384,19 @@ void serviceTagResults() {
 
 // Removes the most recent event OF THE GIVEN TYPE for the active team, so
 // holding the save button takes back a save even if a goal was logged after.
-void removeEvent(uint8_t type) {
-  uint16_t& counter = (type == EV_SAVE) ? g_st.saves[g_team] : g_st.goals[g_team];
+void removeEvent(uint8_t team, uint8_t type) {
+  g_sessionTouched = true;
+  uint16_t& counter = (type == EV_SAVE) ? g_st.saves[team] : g_st.goals[team];
   if (counter == 0) {
     ui::buzz(ui::BUZZ_LONG);   // nothing to remove - still confirm the press
     return;
   }
   counter--;
 
-  uint8_t& n = g_st.logN[g_team];
+  uint8_t& n = g_st.logN[team];
   for (int i = (int)n - 1; i >= 0; i--) {
-    if (g_st.log[g_team][i] == type) {
-      memmove(&g_st.log[g_team][i], &g_st.log[g_team][i + 1], n - i - 1);
+    if (g_st.log[team][i] == type) {
+      memmove(&g_st.log[team][i], &g_st.log[team][i + 1], n - i - 1);
       n--;
       break;
     }
@@ -395,10 +416,10 @@ void removeEvent(uint8_t type) {
       [](const RecentShot& x, uint32_t, uint8_t ty, uint8_t tm) {
         return !x.removed && x.type == ty && x.team == tm;
       },
-      0, type, g_team);
+      0, type, team);
   if (s) s->removed = true;
-  logRow(type == EV_SAVE ? "SAVE_REMOVED" : "GOAL_REMOVED", teamName(g_team),
-         g_st.saves[g_team], g_st.goals[g_team],
+  logRow(type == EV_SAVE ? "SAVE_REMOVED" : "GOAL_REMOVED", teamName(team),
+         g_st.saves[team], g_st.goals[team],
          s ? s->tagId : 0, "", s ? s->sentMs : 0, shotName(type));
   ui::buzz(ui::BUZZ_LONG);
   ui::flash(ui::COL_WARN);
@@ -627,13 +648,11 @@ void drawMain() {
 
 // --- App lifecycle ---------------------------------------------------------
 
-void onEnter() {
-  {
-    Preferences sys;
-    sys.begin("sys", true);
-    g_advanced = sys.getBool("scadv", false);
-    sys.end();
-  }
+// Once per boot (shots::begin() from setup()). prefs stays open for the life
+// of the device: both apps write the session through it.
+void ensureLoaded() {
+  if (g_loaded) return;
+  g_loaded = true;
   prefs.begin("shotcnt", false);
   load();
   // Resume this session's log file if there is one. Without this, stepping out
@@ -647,9 +666,21 @@ void onEnter() {
     g_logPath[0] = '\0';
     prefs.remove("logf");
   }
+}
+
+void onEnter() {
+  {
+    Preferences sys;
+    sys.begin("sys", true);
+    g_advanced = sys.getBool("scadv", false);
+    sys.end();
+  }
+  ensureLoaded();
   g_team = TEAM_HOME;
   g_pendingTeam = -1;
-  g_prompt = (totalShots() > 0);
+  g_possStart = millis();   // possession accrues only while this screen is open
+  // Only for a game carried over from before a power-off, and only once.
+  g_prompt = (totalShots() > 0) && !g_sessionTouched;
   g_dirty = true;
   g_lastClockDraw = 0;
 }
@@ -658,14 +689,15 @@ void onLoop() {
   if (g_prompt) {
     if (g_dirty) { drawPrompt(); g_dirty = false; }
     if (M5.BtnA.wasClicked()) {
-      g_prompt = false; g_dirty = true; ui::buzz(ui::BUZZ_RAMP);
+      g_prompt = false; g_sessionTouched = true; g_dirty = true; ui::buzz(ui::BUZZ_RAMP);
     } else if (M5.BtnB.wasClicked()) {
       resetSession(); g_prompt = false; g_dirty = true; ui::buzz(ui::BUZZ_RAMP);
     }
     return;
   }
 
-  serviceTagResults();
+  // TAG rows are written by shots::service() from the launcher loop now, so
+  // they land whichever app logged the shot.
   if (g_advanced) serviceOrientation();
 
   // wasClicked() and wasHold() are mutually exclusive states in M5Unified, so
@@ -675,11 +707,11 @@ void onLoop() {
   // Hold actions are gated on !navChordActive() because the exit gesture is
   // both buttons held: without the gate, reaching for the launcher would strip
   // a save and a goal off the count on the way out.
-  if (M5.BtnA.wasClicked()) addEvent(EV_SAVE);
-  if (M5.BtnB.wasClicked()) addEvent(EV_GOAL);
+  if (M5.BtnA.wasClicked()) addEvent(g_team, EV_SAVE);
+  if (M5.BtnB.wasClicked()) addEvent(g_team, EV_GOAL);
   if (!navChordActive()) {
-    if (M5.BtnA.wasHold()) removeEvent(EV_SAVE);
-    if (M5.BtnB.wasHold()) removeEvent(EV_GOAL);
+    if (M5.BtnA.wasHold()) removeEvent(g_team, EV_SAVE);
+    if (M5.BtnB.wasHold()) removeEvent(g_team, EV_GOAL);
   }
 
   // Touch is off the counting path by design - only the clock control.
@@ -715,16 +747,44 @@ void onLoop() {
 }
 
 void onExit() {
-  if (g_running) {
-    possFlush();
-    g_st.elapsedMs += millis() - g_runStart;
-    g_running = false;
-  }
+  // The session clock KEEPS RUNNING: the game goes on in the GoPro app (it
+  // used to pause here, back when this was the only screen that counted).
+  // Possession, though, is measured only by flipping THIS screen, so its live
+  // segment is credited now and accrual stops until the next visit.
+  possFlush();
+  g_advanced = false;
+  g_team = TEAM_HOME;   // the GoPro app always counts your goalie
   save();
-  prefs.end();
 }
 
 }  // namespace
+
+// --- Shared session API (shots.h) -------------------------------------------
+
+namespace shots {
+
+void begin() { ensureLoaded(); }
+void service() { serviceTagResults(); }
+
+void record(bool goal) {
+  ensureLoaded();
+  addEvent(TEAM_HOME, goal ? EV_GOAL : EV_SAVE);
+}
+
+void undo(bool goal) {
+  ensureLoaded();
+  removeEvent(TEAM_HOME, goal ? EV_GOAL : EV_SAVE);
+}
+
+void newSession() {
+  ensureLoaded();
+  resetSession();
+}
+
+uint16_t saves() { return g_st.saves[TEAM_HOME]; }
+uint16_t goals() { return g_st.goals[TEAM_HOME]; }
+
+}  // namespace shots
 
 const App APP_SHOTCOUNTER = {
   "SHOT COUNTER",

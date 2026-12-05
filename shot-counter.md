@@ -187,6 +187,22 @@ Design rules, each of which was a bug first:
 - **Clock events write empty count fields, not `0,0`.** They belong to no goalie, and zeros make
   the counts look like they reset mid-game to anything plotting them.
 
+### The GoPro app logs the game too (2026-12-05)
+
+The user wants one app for the whole workflow. The GoPro app counts through the same session as
+this one (`shots.h`: same counts, CSV and undo), for your goalie only. While the camera records,
+LEFT = SAVE and RIGHT = GOAL, both HiLighted, and holding either button undoes. A HiLight is
+always a shot; the CSV says which were goals. The user's video software lets them re-flag a shot as
+a plain highlight. A link that drops mid-game keeps counting (`no-link`, with the alert). New game:
+hold a finger on the GoPro screen for 2 s while the camera is not recording. Consequences here:
+
+- The session loads once at boot (`shots::begin()`), not on entering this app.
+- TAG rows are written from the launcher loop (`shots::service()`), so they land whichever app is
+  open.
+- Leaving this app no longer pauses the session clock. Possession accrues only while this screen is
+  open, because only this screen is flipped.
+- The resume / new-session question is asked once, for a game carried over from before a power-off.
+
 ### Matching tags to footage — the contract for video software
 
 Added 2026-12-05. The user writes their own video software and wants goals and saves told apart on
@@ -213,11 +229,16 @@ but their HiLights stay in the video.
 
 - **`tag_id`, `tag`.** A `SAVE`/`GOAL` row says how its tag left the device (`sent`, `no-link`,
   `send-failed`). A later `TAG` row with the same `tag_id` gives the camera's answer: `confirmed`
-  (one HiLight in the video), `covered` (refused within 1 s of a confirmed tag, so it shares that
-  earlier marker), `rejected-N`, or `timeout` (no marker).
-- **`boot`, `sent_ms`.** `sent_ms` is device `millis()` when the HiLight was queued. The shot row and
-  its `TAG` row carry the same value. An untagged shot (`no-link`) carries the time it was logged,
-  so it can still be placed between tagged neighbours. Clock rows leave it empty. `millis()`
+  (one HiLight in the video), `rejected-N` (refused on every retry), or `timeout` (no marker).
+  `covered` appears only in files from before 2026-12-05.
+- **Every shot gets its own marker (since 2026-12-05).** The camera refuses a HiLight within ~0.75 s
+  of the last one it received. The device now holds a too-soon tag and sends it once the spacing
+  allows, retrying a refusal, for up to 4 sends or 4 s from the press (`gopro.cpp`, "HiLight
+  pacing and retry"). In a scramble, a marker can land up to a few seconds after the press.
+- **`boot`, `sent_ms`.** On a `SAVE`/`GOAL` row, `sent_ms` is device `millis()` at the **press**. On
+  its `TAG` row it is when the HiLight **that landed** was sent: the marker's position. The two
+  differ only when the tag waited for the camera. Match gaps using the `TAG` rows. An untagged shot
+  (`no-link`) carries the time it was logged, so it can still be placed between tagged neighbours. Clock rows leave it empty. `millis()`
   restarts at every power-on and one session spans several power-ons, so **gaps are only valid
   between rows with the same `boot`**. `session_ms` is not usable for this, because it stops while
   the game clock is paused.
