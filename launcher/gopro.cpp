@@ -2,8 +2,14 @@
 
 #include "ble_core.h"
 
+#include "logfile.h"
+
+#include <FFat.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <esp_system.h>
+#include <stdarg.h>
+#include <time.h>
 
 // GOPRO_PROBE = 1: on every link-up, dump the camera's hardware info, all of
 // its statuses and all of its settings to serial, register for EVERY status
@@ -15,6 +21,94 @@
 #endif
 
 namespace gopro {
+
+// --- Link log ----------------------------------------------------------------
+// Why this exists: on 2026-12-0x the link failed DURING A GAME and was fixed by
+// resetting the camera's connections and re-pairing - and nothing recorded why.
+// Every diagnostic line here used to go to Serial only, and nobody has a
+// laptop on the bench. Now they also land in /ble.log on FFat.
+//
+// Lines come from three tasks (the loop, the connect worker, the NimBLE host
+// task's callbacks), and FATFS must not be written from a BLE callback, so
+// linkLog() only formats into a RAM ring; flushLog() on the loop task writes it.
+// The loop runs flushLog() every iteration, so a power-off loses at most the
+// lines of the last few milliseconds.
+namespace {
+constexpr const char* LOG_PATH = "/ble.log";
+constexpr const char* LOG_OLD  = "/ble-old.log";
+constexpr size_t      LOG_MAX  = 128 * 1024;   // ~5-10 games; then one rotation kept
+
+char         g_ring[6144];
+size_t       g_ringLen     = 0;
+uint32_t     g_ringDropped = 0;
+portMUX_TYPE g_logMux      = portMUX_INITIALIZER_UNLOCKED;
+uint32_t     g_boot        = 0;    // boot number, from NVS - the RTC may be wrong
+
+void flushLog() {
+  if (!g_ringLen && !g_ringDropped) return;
+  static char out[sizeof(g_ring)];
+  portENTER_CRITICAL(&g_logMux);
+  const size_t n = g_ringLen;
+  memcpy(out, g_ring, n);
+  g_ringLen = 0;
+  const uint32_t dropped = g_ringDropped;
+  g_ringDropped = 0;
+  portEXIT_CRITICAL(&g_logMux);
+
+  if (!logfile::mounted()) return;   // setup() mounts it; never format from here
+  if (FFat.exists(LOG_PATH)) {
+    File s = FFat.open(LOG_PATH, FILE_READ);
+    const size_t size = s ? s.size() : 0;
+    if (s) s.close();
+    if (size > LOG_MAX) {
+      FFat.remove(LOG_OLD);
+      FFat.rename(LOG_PATH, LOG_OLD);
+    }
+  }
+  File f = FFat.open(LOG_PATH, FILE_APPEND);
+  if (!f) return;
+  if (dropped) f.printf("(log ring overflowed: %lu lines lost)\n", (unsigned long)dropped);
+  f.write((const uint8_t*)out, n);
+  f.close();
+}
+}  // namespace
+
+// One buffer, formatted in place: this also runs inside NimBLE callbacks, on
+// the host task, whose stack is small.
+void linkLog(const char* fmt, ...) {
+  // Boot number + uptime always; wall clock only when it is plausible. The RTC
+  // has been seen reading year 2000, and a confident wrong date is worse than
+  // none - boot + uptime still orders everything.
+  char line[224];
+  const uint32_t ms = millis();
+  int p = snprintf(line, sizeof(line), "B%lu %lu.%03lu ", (unsigned long)g_boot,
+                   (unsigned long)(ms / 1000), (unsigned long)(ms % 1000));
+  const time_t now = time(nullptr);
+  struct tm lt;
+  localtime_r(&now, &lt);
+  if (lt.tm_year + 1900 >= 2025) p += strftime(line + p, sizeof(line) - p, "%Y-%m-%d %H:%M:%S ", &lt);
+  else                           p += snprintf(line + p, sizeof(line) - p, "-- ");
+  const int msgAt = p;
+
+  va_list ap;
+  va_start(ap, fmt);
+  const int m = vsnprintf(line + p, sizeof(line) - p - 1, fmt, ap);   // -1: room for '\n'
+  va_end(ap);
+  size_t len = (m < 0) ? (size_t)p : (size_t)p + (size_t)m;
+  if (len > sizeof(line) - 2) len = sizeof(line) - 2;   // truncated
+  line[len++] = '\n';
+  line[len] = '\0';
+  Serial.printf("[gopro] %s", line + msgAt);
+
+  portENTER_CRITICAL(&g_logMux);
+  if (g_ringLen + len <= sizeof(g_ring)) {
+    memcpy(g_ring + g_ringLen, line, len);
+    g_ringLen += len;
+  } else {
+    g_ringDropped++;
+  }
+  portEXIT_CRITICAL(&g_logMux);
+}
 
 namespace {
 
@@ -99,8 +193,23 @@ constexpr uint8_t CMD_GET_HW_INFO    = 0x3C;
 const uint8_t TLV_GET_ALL_STATUS[]   = { 0x01, QUERY_GET_STATUS };
 const uint8_t TLV_GET_ALL_SETTINGS[] = { 0x01, QUERY_GET_SETTINGS };
 const uint8_t TLV_REG_ALL_STATUS[]   = { 0x01, QUERY_REG_STATUS };
-const uint8_t TLV_GET_HW_INFO[]      = { 0x01, CMD_GET_HW_INFO };
 #endif
+
+// Get Hardware Info, on EVERY link now, for two reasons:
+// * GoPro's BLE spec says the camera is not ready to talk straight after
+//   connecting, and the client "shall continuously poll Get Hardware Info until
+//   it returns a success status" before anything else. We used to register for
+//   statuses immediately - so on a camera still booting from a battery swap,
+//   the registration could be ignored and health stayed blank all period.
+// * Its answer (model, firmware, serial) goes in the link log, so "did
+//   something change on the camera" has an answer: a firmware update, or a
+//   different camera answering at the saved address.
+const uint8_t TLV_GET_HW_INFO[] = { 0x01, CMD_GET_HW_INFO };
+constexpr int      HW_READY_TRIES   = 12;
+constexpr uint32_t HW_READY_WAIT_MS = 250;
+volatile bool g_hwOk = false;        // set by the response handler (NimBLE task)
+char g_hwModel[24] = "", g_hwFw[24] = "", g_hwSerial[24] = "";
+uint32_t g_hwModelNum = 0;
 
 // Keep-alive is a write of setting 91 (LED) = 66. That is genuinely how Open
 // GoPro defines it - it is not a real LED change, it is the documented ping.
@@ -284,7 +393,6 @@ void loadPeer() {
   g_havePeerAddr = true;
   g_peerSaved = true;
   snprintf(g_peer, sizeof(g_peer), "%s", n.c_str());
-  Serial.printf("[gopro] saved camera %s(t%u) \"%s\"\n", a.c_str(), t, g_peer);
 }
 
 void savePeer() {
@@ -295,28 +403,128 @@ void savePeer() {
   p.putString("name", g_peer);
   p.end();
   g_peerSaved = true;
-  Serial.printf("[gopro] camera saved: %s(t%u) \"%s\"\n",
-                g_peerAddr.toString().c_str(), g_peerAddr.getType(), g_peer);
+  linkLog("camera saved: %s(t%u) \"%s\"",
+       g_peerAddr.toString().c_str(), g_peerAddr.getType(), g_peer);
 }
 
-// "Leave the camera alone", remembered across reboots. Needed because
-// reconnecting WAKES the camera: the HERO11 keeps BLE listening while powered
-// off, and a connect turns it back on (seen 2026-11-20). Without this, the
-// camera could not be switched off while the device was on, and every device
-// power-up switched it on. Set by an explicit disconnect(), cleared by an
-// explicit connect() and by forgetBonds() (which clears the namespace).
-bool loadPaused() {
+// --- Key backup ---------------------------------------------------------------
+// Our half of the bond with the camera can be deleted by a failure that may
+// not be permanent:
+// * NimBLE itself deletes it when the camera answers 0x206 "key missing"
+//   (NimBLEClient.cpp, ENC_CHANGE) and retries as a fresh pairing.
+// * We delete it on 0x23D (MIC failure, keys disagree) so a fresh pairing can
+//   happen at all.
+// If the camera only answered that way for a moment - booting after a battery
+// swap, say - it still holds ITS key for us, we no longer hold ours, and a
+// camera that is not in pairing mode refuses the fresh pairing. Then nothing
+// short of resetting the camera's connections gets the link back, which is
+// what happened at a game. So: a copy of our key records (ours and the
+// camera's) is kept in NVS after every good link, and restored ONCE after a
+// failure deleted them. If the restored key fails the same way, the camera
+// really did lose it, and the restore is not retried until a link succeeds.
+//
+// The records are the stack's own struct, stored raw with their size; a build
+// with a different struct layout sees a size mismatch and ignores the copy.
+// Key bytes never go to the log.
+bool readSec(const NimBLEAddress& a, ble_store_value_sec& our, ble_store_value_sec& peer) {
+  ble_store_key_sec k{};
+  k.peer_addr = *a.getBase();
+  return ble_store_read_our_sec(&k, &our) == 0 && ble_store_read_peer_sec(&k, &peer) == 0;
+}
+
+void backupBond(const NimBLEAddress& a) {
+  ble_store_value_sec our{}, peer{};
+  if (!readSec(a, our, peer)) {
+    linkLog("key backup: no key records for %s", a.toString().c_str());
+    return;
+  }
   Preferences p;
   p.begin("gopro", false);
-  const bool v = p.getBool("paused", false);
+  ble_store_value_sec oldOur{}, oldPeer{};
+  const bool same =
+      p.getBytesLength("bk_our") == sizeof(our) && p.getBytesLength("bk_peer") == sizeof(peer) &&
+      p.getBytes("bk_our", &oldOur, sizeof(oldOur)) == sizeof(oldOur) &&
+      p.getBytes("bk_peer", &oldPeer, sizeof(oldPeer)) == sizeof(oldPeer) &&
+      memcmp(&oldOur, &our, sizeof(our)) == 0 && memcmp(&oldPeer, &peer, sizeof(peer)) == 0;
+  if (!same) {
+    p.putBytes("bk_our", &our, sizeof(our));
+    p.putBytes("bk_peer", &peer, sizeof(peer));
+    linkLog("key backup: saved (new key for %s)", a.toString().c_str());
+  }
+  p.end();
+}
+
+bool restoreBond(const NimBLEAddress& a) {
+  ble_store_value_sec our{}, peer{};
+  Preferences p;
+  p.begin("gopro", true);
+  const bool have =
+      p.getBytesLength("bk_our") == sizeof(our) && p.getBytesLength("bk_peer") == sizeof(peer) &&
+      p.getBytes("bk_our", &our, sizeof(our)) == sizeof(our) &&
+      p.getBytes("bk_peer", &peer, sizeof(peer)) == sizeof(peer);
+  p.end();
+  if (!have) return false;
+  if (memcmp(&peer.peer_addr, a.getBase(), sizeof(ble_addr_t)) != 0) return false;   // other camera
+  const bool ok = ble_store_write_our_sec(&our) == 0 && ble_store_write_peer_sec(&peer) == 0;
+  linkLog("key backup: restore for %s %s", a.toString().c_str(), ok ? "OK" : "FAILED");
+  return ok;
+}
+
+bool hasBondBackup() {
+  Preferences p;
+  p.begin("gopro", true);
+  const bool v = p.getBytesLength("bk_our") > 0;
   p.end();
   return v;
 }
-void savePaused(bool v) {
-  Preferences p;
-  p.begin("gopro", false);
-  if (p.getBool("paused", false) != v) p.putBool("paused", v);
-  p.end();
+
+// Our key for the camera was deleted by a failure; restore it on the next
+// attempt (once). Cleared by a good link and by forgetBonds().
+volatile bool g_restoreArmed = false;
+bool          g_restoreUsed  = false;
+
+// One line for the state of the bond store - logged at stack-up, after every
+// failure, and on forget, so a vanished key shows up in the log as a change.
+void logBonds(const char* why) {
+  if (!blecore::up()) return;
+  const int n = NimBLEDevice::getNumBonds();
+  char list[120];
+  int k = 0;
+  list[0] = '\0';
+  for (int i = 0; i < n && k < (int)sizeof(list) - 24; i++) {
+    k += snprintf(list + k, sizeof(list) - k, " %s", NimBLEDevice::getBondedAddress(i).toString().c_str());
+  }
+  linkLog("bonds (%s): %d [%s ] saved-cam-bonded=%d backup=%d", why, n, list,
+       g_havePeerAddr ? (int)NimBLEDevice::isBonded(g_peerAddr) : -1, (int)hasBondBackup());
+}
+
+// Attempts in a row where the camera was THERE (answered a connect, or was
+// heard in the scan) and still did not link. Three means the camera is
+// refusing us, and the screen should say pairing mode rather than "turn the
+// camera on". GoPro has an open firmware bug of exactly this shape (OpenGoPro
+// issue #476: after a power cycle the camera ignores a bonded client until
+// it is put back in pairing mode).
+int g_refusedStreak = 0;
+constexpr int REFUSED_HINT = 3;
+
+// Link bookkeeping for the log.
+uint32_t g_attempt        = 0;
+bool     g_attemptByUser  = false;
+uint32_t g_linkUpAt       = 0;
+uint32_t g_keepAliveFails = 0;
+
+const char* reasonText(int r) {
+  switch (r) {
+    case 0x208: return "supervision timeout - out of range or camera died";
+    case 0x213: return "camera ended the link (power off / sleep)";
+    case 0x216: return "we ended the link";
+    case 0x22A: return "different transaction collision";
+    case 0x23B: return "unacceptable connection parameters";
+    case 0x23D: return "MIC failure - keys disagree";
+    case 0x23E: return "failed to establish";
+    case 0x206: return "key missing";
+    default:    return "";
+  }
 }
 
 void clearPeer() {
@@ -341,7 +549,13 @@ class ClientCB : public NimBLEClientCallbacks {
     // readable afterwards, and reason codes are what tell the cases apart.
     // NimBLE reports HCI reasons as 0x200 + code (0x213 = remote user ended,
     // 0x208 = supervision timeout, 0x23D = MIC failure / key mismatch).
-    Serial.printf("[gopro] disconnect reason=0x%X (state %u)\n", reason, (unsigned)g_state);
+    if (g_state == READY) {
+      linkLog("LINK DOWN reason=0x%X %s; up %lus, tags ok %lu, keepalive fails %lu",
+           reason, reasonText(reason), (unsigned long)((millis() - g_linkUpAt) / 1000),
+           (unsigned long)g_hiOk, (unsigned long)g_keepAliveFails);
+    } else {
+      linkLog("disconnect reason=0x%X %s (during %s)", reason, reasonText(reason), stateText());
+    }
     g_chrCmd   = nullptr;
     g_chrSet   = nullptr;
     g_chrQuery = nullptr;
@@ -370,12 +584,12 @@ class ClientCB : public NimBLEClientCallbacks {
     // ota = the address on air right now; id = the identity address the bond
     // is stored under. If they differ the camera uses a private address, and
     // reconnecting by the ota address after a camera reboot will miss.
-    Serial.printf("[gopro] auth: enc=%d bonded=%d authn=%d keysize=%u ota=%s(t%u) id=%s(t%u) mtu=%u\n",
-                  connInfo.isEncrypted(), connInfo.isBonded(), connInfo.isAuthenticated(),
-                  connInfo.getSecKeySize(),
-                  connInfo.getAddress().toString().c_str(), connInfo.getAddress().getType(),
-                  connInfo.getIdAddress().toString().c_str(), connInfo.getIdAddress().getType(),
-                  connInfo.getMTU());
+    linkLog("auth: enc=%d bonded=%d authn=%d keysize=%u ota=%s(t%u) id=%s(t%u) mtu=%u",
+         connInfo.isEncrypted(), connInfo.isBonded(), connInfo.isAuthenticated(),
+         connInfo.getSecKeySize(),
+         connInfo.getAddress().toString().c_str(), connInfo.getAddress().getType(),
+         connInfo.getIdAddress().toString().c_str(), connInfo.getIdAddress().getType(),
+         connInfo.getMTU());
     if (!connInfo.isEncrypted()) {
       setError("not encrypted - cmds will be ignored");
     }
@@ -472,6 +686,33 @@ void handleCommandResp(const uint8_t* m, size_t n) {
 #endif
   if (n < 2) return;
 
+  // Hardware info: a run of [len][value] fields - model number, model name,
+  // board type, firmware, serial, AP SSID, AP MAC (OpenGoPro GetHardwareInfo).
+  // Only stored here; the connect worker logs it (no NVS from this task).
+  if (m[0] == CMD_GET_HW_INFO) {
+    if (m[1] != 0) return;   // not ready yet - the worker polls again
+    char* dst[] = { nullptr, g_hwModel, nullptr, g_hwFw, g_hwSerial };
+    size_t i = 2;
+    for (int field = 0; field < 5 && i < n; field++) {
+      const uint8_t fl = m[i++];
+      if (i + fl > n) break;
+      if (field == 0) {
+        g_hwModelNum = 0;
+        for (uint8_t k = 0; k < fl && k < 4; k++) g_hwModelNum = (g_hwModelNum << 8) | m[i + k];
+      } else if (dst[field]) {
+        const size_t c = fl < 23 ? fl : 23;
+        for (size_t k = 0; k < c; k++) {
+          const char ch = (char)m[i + k];
+          dst[field][k] = (ch >= 32 && ch < 127) ? ch : '?';
+        }
+        dst[field][c] = '\0';
+      }
+      i += fl;
+    }
+    g_hwOk = true;
+    return;
+  }
+
   bool covered = false;
   if (m[0] == CMD_TAG_HILIGHT) {
     portENTER_CRITICAL(&g_tagMux);
@@ -521,9 +762,12 @@ void applyStatus(uint8_t id, const uint8_t* v, uint8_t vlen) {
 
   int32_t before = 0, after = 0;
   switch (id) {
-    case STATUS_ENCODING:
-      g_rec = x ? REC_ACTIVE : REC_STOPPED;
+    case STATUS_ENCODING: {
+      const Rec r = x ? REC_ACTIVE : REC_STOPPED;
+      if (r != g_rec) linkLog("camera %s", r == REC_ACTIVE ? "RECORDING" : "not recording");
+      g_rec = r;
       return;
+    }
     case STATUS_BATTERY:
       before = g_batt;
       g_batt = (x > 100) ? -1 : (int16_t)x;
@@ -548,8 +792,11 @@ void applyStatus(uint8_t id, const uint8_t* v, uint8_t vlen) {
     default:
       return;
   }
-  // Changes only - the 30 s poll of 35 would otherwise fill the log.
-  if (before != after) Serial.printf("[gopro] status %u = %ld\n", id, (long)after);
+  // Changes only - the 30 s poll of 35 would otherwise fill the log. Video time
+  // left changes on every poll while recording, so it stays on serial only.
+  if (before == after) return;
+  if (id == STATUS_VIDEO_LEFT) Serial.printf("[gopro] status %u = %ld\n", id, (long)after);
+  else                         linkLog("status %u = %ld", id, (long)after);
 }
 
 // A complete query response: [query id][status][ id, len, value ]...
@@ -625,18 +872,52 @@ bool write(NimBLERemoteCharacteristic* chr, const uint8_t* tlv, size_t len);
 // this the haptics and screen would freeze during every connect attempt.
 
 // Fast path: reconnect to a camera we have already bonded with, by address,
-// without scanning. Returns false to fall through to a full scan.
-bool reconnectDirect() {
+// without scanning. Returns false to fall through to a full scan. `seen` is
+// set when the camera answered - it is there, whatever happens next.
+bool reconnectDirect(bool& seen) {
   if (!g_havePeerAddr) return false;
-  Serial.printf("[gopro] direct connect to %s(t%u)\n",
-                g_peerAddr.toString().c_str(), g_peerAddr.getType());
+
+  // A failure last time deleted our key for this camera (see "Key backup").
+  // Put it back, once, before trying again.
+  if (g_restoreArmed && !g_restoreUsed && !NimBLEDevice::isBonded(g_peerAddr)) {
+    g_restoreArmed = false;
+    if (restoreBond(g_peerAddr)) g_restoreUsed = true;
+  }
+
+  linkLog("attempt %lu (%s): direct connect to %s(t%u) bonded=%d",
+       (unsigned long)g_attempt, g_attemptByUser ? "button" : "auto",
+       g_peerAddr.toString().c_str(), g_peerAddr.getType(),
+       (int)NimBLEDevice::isBonded(g_peerAddr));
   g_state = CONNECTING;
   if (!g_client) {
     g_client = NimBLEDevice::createClient();
     g_client->setClientCallbacks(&g_clientCB, false);
   }
   g_client->setConnectTimeout(6000);
-  return g_client->connect(g_peerAddr);
+  const uint32_t t0 = millis();
+  if (g_client->connect(g_peerAddr)) {
+    seen = true;
+    return true;
+  }
+  linkLog("direct connect failed after %lums err=%d - scanning",
+       (unsigned long)(millis() - t0), g_client->getLastError());
+  return false;
+}
+
+// Was it the same camera, on the same firmware, as last time? Answers "did
+// something change on the GoPro" without guessing.
+void logCameraIdentity(int tries) {
+  linkLog("camera ready after %d poll(s): model %lu \"%s\" fw %s serial %s",
+       tries, (unsigned long)g_hwModelNum, g_hwModel, g_hwFw, g_hwSerial);
+  Preferences p;
+  p.begin("gopro", false);
+  const String fw = p.getString("fw", "");
+  const String sn = p.getString("serial", "");
+  if (sn.length() && sn != g_hwSerial) linkLog("CAMERA CHANGED: serial %s -> %s", sn.c_str(), g_hwSerial);
+  if (fw.length() && fw != g_hwFw)     linkLog("CAMERA FIRMWARE CHANGED: %s -> %s", fw.c_str(), g_hwFw);
+  if (fw != g_hwFw)     p.putString("fw", g_hwFw);
+  if (sn != g_hwSerial) p.putString("serial", g_hwSerial);
+  p.end();
 }
 
 // Shared tail: secure the link and resolve characteristics. Used by both the
@@ -644,6 +925,9 @@ bool reconnectDirect() {
 // accidentally skipped on one of them.
 bool secureAndDiscover() {
   g_state = SECURING;
+  const NimBLEAddress peer = g_client->getPeerAddress();
+  const bool bondedBefore = NimBLEDevice::isBonded(peer);
+  const uint32_t t0 = millis();
   if (!g_client->secureConnection()) {
     // Why it failed decides what to do. The two sides each hold a key; if
     // only one does, they can never encrypt again, and the old advice
@@ -660,30 +944,43 @@ bool secureAndDiscover() {
     //   pairing mode). Nothing to delete.
     // * Anything else (timeouts, link dropped mid-way) is transient: keep the
     //   bond, a working key must not be thrown away over a bad radio moment.
+    // Both deletions are undone once by the key backup, in case the camera
+    // only said so for a moment.
     const int err = g_client->getLastError();
-    const NimBLEAddress peer = g_client->getPeerAddress();
     const bool keyMismatch  = (err == 0x23D);
     const bool needsPairing = (err == 0x206) || keyMismatch || (err >= 0x500 && err < 0x600);
-    Serial.printf("[gopro] secureConnection failed err=0x%X peer=%s bonded=%d -> %s\n",
-                  err, peer.toString().c_str(), NimBLEDevice::isBonded(peer),
-                  needsPairing ? "needs pairing mode" : "transient, will retry");
+    linkLog("secure FAILED err=0x%X %s after %lums peer=%s bonded %d->%d -> %s",
+         err, reasonText(err), (unsigned long)(millis() - t0), peer.toString().c_str(),
+         (int)bondedBefore, (int)NimBLEDevice::isBonded(peer),
+         needsPairing ? "needs pairing mode" : "transient, will retry");
     if (keyMismatch && NimBLEDevice::isBonded(peer)) {
       NimBLEDevice::deleteBond(peer);
-      Serial.println("[gopro] deleted the stale bond for this camera only");
+      linkLog("deleted the stale bond for this camera only");
     }
+    if (bondedBefore && !NimBLEDevice::isBonded(peer)) {
+      if (!g_restoreUsed) {
+        g_restoreArmed = true;
+        linkLog("our key for the camera is gone; the backup is tried on the next attempt");
+      } else {
+        linkLog("our key is gone AGAIN after a restore - the camera really lost it");
+      }
+    }
+    logBonds("after secure failure");
     g_needsPairing = needsPairing;
     if (needsPairing) {
-      setError("camera forgot us - pairing mode");
+      setError("camera refused us - pairing mode");
     } else {
       snprintf(g_error, sizeof(g_error), "pairing failed (0x%X) - retrying", err);
     }
     g_client->disconnect();
     return false;
   }
+  linkLog("secure OK in %lums (bonded before=%d)", (unsigned long)(millis() - t0), (int)bondedBefore);
 
   NimBLERemoteService* svc = g_client->getService(SVC_CONTROL_QUERY);
   if (!svc) {
     setError("no FEA6 service");
+    linkLog("service discovery: no FEA6 service");
     g_client->disconnect();
     return false;
   }
@@ -696,43 +993,61 @@ bool secureAndDiscover() {
 
   if (!g_chrCmd) {
     setError("no command characteristic");
+    linkLog("service discovery: no command characteristic");
     g_client->disconnect();
     return false;
   }
   // A half-received message from a previous link must not prefix this one.
   g_accCmd.active = false;
   g_accQuery.active = false;
-  if (resp)  resp->subscribe(true, onNotify);
-  if (qresp) qresp->subscribe(true, onQueryNotify);
-  Serial.printf("[gopro] linked: peer=%s(t%u) name=\"%s\" cmd=%d set=%d query=%d resp=%d qresp=%d\n",
-                g_client->getPeerAddress().toString().c_str(), g_client->getPeerAddress().getType(),
-                g_peer, g_chrCmd != nullptr, g_chrSet != nullptr, g_chrQuery != nullptr,
-                resp != nullptr, qresp != nullptr);
+  // GoPro does not cache subscriptions across links; they are redone every time.
+  const bool subCmd = resp  && resp->subscribe(true, onNotify);
+  const bool subQry = qresp && qresp->subscribe(true, onQueryNotify);
+  linkLog("LINKED: peer=%s(t%u) name=\"%s\" cmd=%d set=%d query=%d sub-resp=%d sub-qresp=%d",
+       peer.toString().c_str(), peer.getType(), g_peer,
+       g_chrCmd != nullptr, g_chrSet != nullptr, g_chrQuery != nullptr, (int)subCmd, (int)subQry);
 
-  g_needsPairing = false;
-  const NimBLEAddress linkedAddr = g_client->getPeerAddress();
-  const bool changed = !g_havePeerAddr || !(linkedAddr == g_peerAddr);
+  g_needsPairing  = false;
+  g_refusedStreak = 0;
+  g_restoreArmed  = false;
+  g_restoreUsed   = false;
+  const bool changed = !g_havePeerAddr || !(peer == g_peerAddr);
   g_havePeerAddr = true;
-  g_peerAddr = linkedAddr;
+  g_peerAddr = peer;
   if (changed || !g_peerSaved) savePeer();
+  backupBond(peer);
   g_lastKeepAlive = millis();
   g_autoReconnect = true;
   g_rec = REC_UNKNOWN;   // until the camera answers, we do not know
   resetHealth();
   g_hiAck = ACK_NONE;
   g_lastVideoPoll = millis();   // the registration reply carries 35 already
+  g_linkUpAt = millis();
+  g_keepAliveFails = 0;
   g_state = READY;
 
-  // Subscribe to recording state and camera health. Must come after
-  // g_state=READY because write() refuses anything else. The camera answers
+  // Wait for the camera to say it is ready (see TLV_GET_HW_INFO). Must come
+  // after g_state=READY because write() refuses anything else. A camera that
+  // never answers does not stop the link - tags may still work - but it is
+  // logged, because that is the kind of camera that ignores what comes next.
+  g_hwOk = false;
+  int tries = 0;
+  while (!g_hwOk && tries < HW_READY_TRIES && g_state == READY) {
+    tries++;
+    write(g_chrCmd, TLV_GET_HW_INFO, sizeof(TLV_GET_HW_INFO));
+    for (uint32_t w = 0; w < HW_READY_WAIT_MS && !g_hwOk; w += 25) vTaskDelay(pdMS_TO_TICKS(25));
+  }
+  if (g_hwOk) logCameraIdentity(tries);
+  else        linkLog("camera did not answer Get Hardware Info in %d polls - continuing", tries);
+
+  // Subscribe to recording state and camera health. The camera answers
   // immediately with the current values and then pushes every change, so this
   // one write is the whole mechanism - if it fails we simply stay UNKNOWN,
   // which is honest.
-  write(g_chrQuery, TLV_REG_STATUSES, sizeof(TLV_REG_STATUSES));
+  if (!write(g_chrQuery, TLV_REG_STATUSES, sizeof(TLV_REG_STATUSES))) {
+    linkLog("status registration write failed");
+  }
 #if GOPRO_PROBE
-  Serial.println("[gp] --- probe: hardware info ---");
-  write(g_chrCmd, TLV_GET_HW_INFO, sizeof(TLV_GET_HW_INFO));
-  vTaskDelay(pdMS_TO_TICKS(400));
   Serial.println("[gp] --- probe: all statuses ---");
   write(g_chrQuery, TLV_GET_ALL_STATUS, sizeof(TLV_GET_ALL_STATUS));
   vTaskDelay(pdMS_TO_TICKS(800));
@@ -745,17 +1060,9 @@ bool secureAndDiscover() {
   return true;
 }
 
-void connectTask(void*) {
-  g_taskBusy = true;
-  g_error[0] = '\0';
-
-  // Try the cheap path first.
-  if (reconnectDirect() && secureAndDiscover()) {
-    g_taskBusy = false;
-    vTaskDelete(nullptr);
-    return;
-  }
-
+// Slow path: scan, pick the saved camera (or, with none saved, the first
+// GoPro), connect, secure.
+bool scanAndConnect(bool& seen) {
   // Keep a saved camera's name for the screen; only a fresh pair starts blank.
   if (!g_havePeerAddr) g_peer[0] = '\0';
   g_state = SCANNING;
@@ -766,37 +1073,56 @@ void connectTask(void*) {
   NimBLEScanResults results = scan->getResults(SCAN_SECONDS * 1000, false);
 
   const NimBLEAdvertisedDevice* target = nullptr;
-  Serial.printf("[gopro] scan: %d devices\n", results.getCount());
+  bool byName = false;
+  int gopros = 0;
   for (int i = 0; i < results.getCount(); i++) {
     const NimBLEAdvertisedDevice* d = results.getDevice(i);
     // GoPro advertises the FEA6 control service. Fall back to the name, since
     // some models only put the service UUID in the scan response.
     const bool svc  = d->isAdvertisingService(SVC_CONTROL_QUERY);
     const bool name = d->getName().rfind("GoPro", 0) == 0;
-    if (svc || name) {
-      // Once a camera is saved, ONLY that camera. Reconnecting now happens
-      // unattended from power-on, and at a rink full of other parents'
-      // GoPros "the first one heard" would try to pair with a stranger's
-      // camera, fail, and look exactly like a broken bond. Pairing a
-      // different camera means Forget first, which clears the saved one.
-      const bool ours = !g_havePeerAddr || d->getAddress() == g_peerAddr;
-      // Log every candidate, not just the one taken.
-      Serial.printf("[gopro]   candidate %s(t%u) \"%s\" rssi=%d fea6=%d%s\n",
-                    d->getAddress().toString().c_str(), d->getAddress().getType(),
-                    d->getName().c_str(), d->getRSSI(), svc,
-                    !ours ? "  (not the saved camera)" : (target ? "" : "  <- taken"));
-      if (ours && !target) target = d;
+    if (!svc && !name) continue;
+    gopros++;
+    // Once a camera is saved, ONLY that camera. Connecting happens on a button
+    // press and on auto-reconnect, and at a rink full of other parents'
+    // GoPros "the first one heard" would try to pair with a stranger's camera,
+    // fail, and look exactly like a broken bond. Pairing a different camera
+    // means Forget first, which clears the saved one.
+    //
+    // One exception: the saved camera's NAME ("GoPro 1234" - the last digits
+    // of its serial) at a NEW address. The HERO11's address has been stable
+    // across reboots, but a static random address is allowed to change at
+    // power-up, and nobody has checked a battery swap. If it ever does change,
+    // the address-only rule would lock the device out of its own camera for
+    // good; following the name, and logging it loudly, does not. Another
+    // camera cannot pass this: its name carries different digits.
+    const bool addrMatch = !g_havePeerAddr || d->getAddress() == g_peerAddr;
+    const bool nameMatch = g_havePeerAddr && !addrMatch && strncmp(g_peer, "GoPro", 5) == 0 &&
+                           d->getName() == g_peer;
+    const bool take = !target && (addrMatch || nameMatch);
+    linkLog("  candidate %s(t%u) \"%s\" rssi=%d fea6=%d%s",
+         d->getAddress().toString().c_str(), d->getAddress().getType(),
+         d->getName().c_str(), d->getRSSI(), svc,
+         take ? (nameMatch ? "  <- SAVED NAME AT A NEW ADDRESS, taken" : "  <- taken")
+              : (addrMatch || nameMatch ? "" : "  (not the saved camera)"));
+    if (take) {
+      target = d;
+      byName = nameMatch;
     }
   }
+  linkLog("scan: %d devices, %d GoPro", results.getCount(), gopros);
 
   if (!target) {
     setError(g_havePeerAddr ? "camera not found - is it on?"
                             : "no GoPro found - is it in pairing mode?");
     g_state = FAILED;
     scan->clearResults();
-    g_taskBusy = false;
-    vTaskDelete(nullptr);
-    return;
+    return false;
+  }
+  seen = true;
+  if (byName) {
+    linkLog("ADDRESS CHANGED: saved camera \"%s\" was %s, now %s", g_peer,
+         g_peerAddr.toString().c_str(), target->getAddress().toString().c_str());
   }
 
   // The name rides in the scan response, which a scan does not always catch -
@@ -816,20 +1142,56 @@ void connectTask(void*) {
   }
   g_client->setConnectTimeout(10000);
 
+  const uint32_t t0 = millis();
   if (!g_client->connect(target)) {
+    linkLog("connect to %s failed after %lums err=%d", target->getAddress().toString().c_str(),
+         (unsigned long)(millis() - t0), g_client->getLastError());
     setError("connect failed");
     g_state = FAILED;
     scan->clearResults();
-    g_taskBusy = false;
-    vTaskDelete(nullptr);
-    return;
+    return false;
   }
   scan->clearResults();
 
   // THE step that cannot be skipped. Without an encrypted link the camera
   // accepts writes and ignores them.
-  if (!secureAndDiscover()) g_state = FAILED;
+  if (!secureAndDiscover()) {
+    g_state = FAILED;
+    return false;
+  }
+  return true;
+}
 
+void connectTask(void*) {
+  g_taskBusy = true;
+  g_error[0] = '\0';
+  g_attempt++;
+  const uint32_t t0 = millis();
+
+  bool seen = false;
+  bool linked = false;
+  if (!g_havePeerAddr) {
+    linkLog("attempt %lu (%s): no saved camera - scanning for one in pairing mode",
+         (unsigned long)g_attempt, g_attemptByUser ? "button" : "auto");
+  }
+  // Try the cheap path first.
+  if (reconnectDirect(seen)) linked = secureAndDiscover();
+  if (!linked) linked = scanAndConnect(seen);
+
+  if (!linked) {
+    // Seen but not linked, attempt after attempt: the camera is refusing us,
+    // and "turn the camera on" is the wrong advice. Not seen at all (off, out
+    // of range, battery out) does not count either way.
+    if (seen) g_refusedStreak++;
+    if (g_refusedStreak >= REFUSED_HINT && !g_needsPairing) {
+      g_needsPairing = true;
+      setError("camera refusing us - pairing mode");
+    }
+    linkLog("attempt %lu FAILED in %lus: %s (camera seen=%d, refused streak %d)",
+         (unsigned long)g_attempt, (unsigned long)((millis() - t0) / 1000), g_error,
+         (int)seen, g_refusedStreak);
+  }
+  g_attemptByUser = false;
   g_taskBusy = false;
   vTaskDelete(nullptr);
 }
@@ -870,8 +1232,8 @@ void serviceHealthAlerts() {
 
   if (fire) {
     g_healthEvt = true;
-    Serial.printf("[gopro] health alert: batt=%d video=%lds storage=%d hot=%d cold=%d\n",
-                  b, (long)vs, sd, hot, cold);
+    linkLog("health alert: batt=%d video=%lds storage=%d hot=%d cold=%d",
+         b, (long)vs, sd, hot, cold);
   }
 }
 
@@ -894,23 +1256,68 @@ void begin() {
   g_state = IDLE;
   g_error[0] = '\0';
   if (!g_havePeerAddr) loadPeer();
+  // Our own address too: if it ever changed, the camera would not know us.
+  linkLog("stack up: own addr %s", NimBLEDevice::getAddress().toString().c_str());
+  logBonds("stack up");
 }
 
-bool startIfPaired() {
-  loadPeer();
-  if (!g_havePeerAddr) return false;
-  if (loadPaused()) {
-    // Deliberately disconnected before the reboot. Leave the radio off and the
-    // camera asleep; LEFT in the GoPro app resumes.
-    Serial.println("[gopro] auto-connect paused by an explicit disconnect");
-    return false;
+void bootLog() {
+  Preferences p;
+  p.begin("gplog", false);
+  g_boot = p.getUInt("boot", 0) + 1;
+  p.putUInt("boot", g_boot);
+  p.end();
+  {
+    // Left behind by the build that connected at power-on; nothing reads it now.
+    Preferences g;
+    g.begin("gopro", false);
+    if (g.isKey("paused")) g.remove("paused");
+    g.end();
   }
-  begin();
-  // Arm auto-reconnect and backdate the last attempt, so service() starts
-  // the first connect on its very next call instead of 20 s from now.
-  g_autoReconnect = true;
-  g_lastAttempt = millis() - RECONNECT_INTERVAL_MS;
-  return true;
+  loadPeer();
+
+  // The reset reason separates "double-pressed the power button" (POWERON)
+  // from a crash (PANIC / *WDT) or a sagging battery (BROWNOUT) - and a crash
+  // mid-game looks exactly like a link drop from the bench.
+  const char* why = "?";
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   why = "power-on"; break;
+    case ESP_RST_SW:        why = "software restart"; break;
+    case ESP_RST_PANIC:     why = "CRASH (panic)"; break;
+    case ESP_RST_INT_WDT:   why = "CRASH (interrupt watchdog)"; break;
+    case ESP_RST_TASK_WDT:  why = "CRASH (task watchdog)"; break;
+    case ESP_RST_WDT:       why = "CRASH (watchdog)"; break;
+    case ESP_RST_BROWNOUT:  why = "BROWNOUT (battery sag)"; break;
+    case ESP_RST_DEEPSLEEP: why = "deep sleep wake"; break;
+    case ESP_RST_USB:       why = "USB reset"; break;
+    default: break;
+  }
+  linkLog("=== BOOT %lu (%s), build %s %s; saved camera: %s(t%u) \"%s\"",
+       (unsigned long)g_boot, why, __DATE__, __TIME__,
+       g_havePeerAddr ? g_peerAddr.toString().c_str() : "none",
+       g_havePeerAddr ? g_peerAddr.getType() : 0, g_peer);
+  flushLog();
+}
+
+void serialInfo() {
+  Serial.printf("BLEINFO state=%s error=\"%s\" saved=%s(t%u) \"%s\" auto=%d needsPairing=%d "
+                "refusedStreak=%d restoreArmed=%d restoreUsed=%d backup=%d boot=%lu\n",
+                stateText(), g_error,
+                g_havePeerAddr ? g_peerAddr.toString().c_str() : "none",
+                g_havePeerAddr ? g_peerAddr.getType() : 0, g_peer,
+                (int)g_autoReconnect, (int)g_needsPairing, g_refusedStreak,
+                (int)g_restoreArmed, (int)g_restoreUsed, (int)hasBondBackup(),
+                (unsigned long)g_boot);
+  if (!blecore::up()) {
+    Serial.println("BLEINFO stack down - open the GoPro app to list bonds");
+    return;
+  }
+  Serial.printf("BLEINFO own addr %s\n", NimBLEDevice::getAddress().toString().c_str());
+  const int n = NimBLEDevice::getNumBonds();
+  for (int i = 0; i < n; i++) {
+    Serial.printf("BLEINFO bond %d: %s\n", i, NimBLEDevice::getBondedAddress(i).toString().c_str());
+  }
+  Serial.printf("BLEINFO camera fw %s serial %s\n", g_hwFw, g_hwSerial);
 }
 
 bool hasSavedCamera() { return g_havePeerAddr; }
@@ -936,16 +1343,17 @@ void end() {
 void connect() {
   if (!g_stackUp || g_taskBusy) return;
   if (g_state == READY) return;
-  savePaused(false);   // an explicit connect lifts a persisted disconnect
-  xTaskCreate(connectTask, "gopro", 6144, nullptr, 4, nullptr);
+  g_attemptByUser = true;
+  g_lastAttempt = millis();   // the next auto retry counts from this one
+  xTaskCreate(connectTask, "gopro", 8192, nullptr, 4, nullptr);
 }
 
 void disconnect() {
   // An explicit disconnect must stick. Without clearing this, service() would
   // reconnect within seconds and the button would appear not to work.
+  linkLog("user: disconnect (was %s)", stateText());
   g_autoReconnect = false;
   g_linkLost = false;
-  savePaused(true);    // ...and across a reboot - see loadPaused()
   if (g_client && g_client->isConnected()) g_client->disconnect();
   g_rec = REC_UNKNOWN;
   resetHealth();
@@ -954,8 +1362,14 @@ void disconnect() {
 
 void forgetBonds() {
   disconnect();
-  clearPeer();
+  linkLog("user: FORGET camera \"%s\" - saved camera, bonds and key backup cleared", g_peer);
+  clearPeer();   // also clears the key backup and fw/serial (same namespace)
   NimBLEDevice::deleteAllBonds();
+  g_restoreArmed = false;
+  g_restoreUsed = false;
+  g_needsPairing = false;
+  g_refusedStreak = 0;
+  logBonds("after forget");
   setError("bonds cleared");
 }
 
@@ -1080,6 +1494,7 @@ bool takeHealthAlertEvent() {
 }
 
 void service() {
+  flushLog();   // first, and whatever the link is doing - see "Link log"
   if (!g_stackUp || g_taskBusy) return;
 
   // A HiLight the camera never answered is a lost tag, and silence is exactly
@@ -1112,7 +1527,10 @@ void service() {
     }
     if (now - g_lastKeepAlive < KEEPALIVE_INTERVAL_MS) return;
     g_lastKeepAlive = now;
-    write(g_chrSet, TLV_KEEPALIVE, sizeof(TLV_KEEPALIVE));
+    if (!write(g_chrSet, TLV_KEEPALIVE, sizeof(TLV_KEEPALIVE))) {
+      // The first failure on a link is logged; the count is in LINK DOWN.
+      if (g_keepAliveFails++ == 0) linkLog("keep-alive write failed");
+    }
     return;
   }
 
@@ -1122,7 +1540,7 @@ void service() {
   if (g_state != IDLE && g_state != FAILED) return;
   if (millis() - g_lastAttempt < RECONNECT_INTERVAL_MS) return;
   g_lastAttempt = millis();
-  xTaskCreate(connectTask, "gopro", 6144, nullptr, 4, nullptr);
+  xTaskCreate(connectTask, "gopro", 8192, nullptr, 4, nullptr);
 }
 
 }  // namespace gopro

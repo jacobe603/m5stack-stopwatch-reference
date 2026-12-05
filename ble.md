@@ -235,7 +235,34 @@ volume the USB serial drops characters, so read values id by id rather than trus
 
 The HERO11 uses a **static random address** (`da:8d:...`, type 1, top two bits set): the on-air and
 identity addresses were identical, and it came back the same after a device reboot and a full scan.
-It does not rotate, so a direct reconnect by address survives a camera reboot. The bond from earlier
+It does not rotate, so a direct reconnect by address survives a camera reboot.
+
+**But it is not permanent.** On 2026-12-05 the saved camera was `e7:fc:c2:02:64:51` ("GoPro 6763"),
+not `da:8d:...`. Between the two dates the link failed mid-game and was fixed by Reset Connections
+on the camera plus a re-pair. Either the reset or a battery pull gave the camera a new address. A
+static random address may legally change at power-up. Until 2026-12-05 the scan accepted only the
+saved address, so an address change alone locked the device out. The scan now also accepts the
+saved **name** at a new address, and logs `ADDRESS CHANGED`.
+
+**Battery pull and power button do NOT change it (verified 2026-12-05, `/ble.log` boots 2-3).** A
+link that ended in `0x208` with the camera then silent in a scan (0 GoPros heard: a powered-off
+HERO11 still advertises, a battery-less one does not) came back at the same `e7:fc:...`. So did a
+power-button off (`0x213`). The camera serial and firmware matched on every link, and no key was
+deleted. That leaves the camera's Reset Connections as what moved the address, which fits it
+generating a new identity. The cause of the mid-game failure itself is still unknown; the log is
+there to catch the next one.
+
+**NimBLE deletes our key on its own.** When the camera answers encryption with 0x206 (key missing),
+`NimBLEClient.cpp` (ENC_CHANGE) deletes our bond and retries as a fresh pairing, and `gopro.cpp`
+does the same on 0x23D. If the camera only answered that way for a moment, it still holds its key
+and we no longer hold ours, so it refuses to pair until it is in pairing mode. `gopro.cpp` keeps a
+copy of our key records in NVS and restores it once after such a deletion (see "Key backup").
+
+**GoPro's own reconnect bug.** OpenGoPro issue #476 (open, "requires firmware changes"): after a
+power cycle, a HERO12 (and one HERO9 report) ignored a bonded client until the camera was put back
+in pairing mode. The device counts attempts where the camera was seen but refused. After 3 in a
+row it shows "put camera in pairing mode". Pairing mode is the fix, not Reset Connections, which
+also unpairs the phone. The bond from earlier
 sessions still encrypted (`enc=1 bonded=1 keysize=16`) with the camera **not** in pairing mode.
 `gopro.cpp` logs all of this, plus the disconnect reason, to serial on every connect.
 

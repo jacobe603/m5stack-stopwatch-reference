@@ -42,6 +42,7 @@ $env:PATH = "C:\Program Files\Arduino CLI;$env:PATH"
 | Find the port | `arduino-cli board list` — this machine is **COM7** (`VID_303A&PID_1001`); it was COM5 until 2026-11-17, so if COM7 fails, re-check |
 | Read serial | `python tools/capture.py --port COM7 --seconds 20` |
 | Pull session CSVs over USB | `python tools/pulllogs.py --port COM7 --latest` (no Wi-Fi needed; no option = list) |
+| Read the GoPro link log | `python tools/pulllogs.py --port COM7 --ble --stdout` |
 | Hardware validation sketch | same two commands with `validate` in place of `launcher` |
 
 **Always pass `--build-path .build`** (gitignored). Measured on this machine, 2026-08-16: a cold
@@ -118,9 +119,16 @@ each failed intermittently when violated.
 **Persistence is NVS via `Preferences`,** in three namespaces:
 - `sys`: brightness, and `scadv` (the advanced shot counter toggle)
 - `shotcnt`: a versioned `Persist` struct plus the active log path
-- `gopro`: the saved camera's address and name, and `paused` (an explicit disconnect, kept across
-  reboots because reconnecting wakes the camera). The device reconnects at power-on unless paused.
-  `forgetBonds()` clears the namespace.
+- `gopro`: the saved camera's address and name, a backup of our bond key records (`bk_our`,
+  `bk_peer`), and the camera's last firmware/serial. The device does **not** connect at power-on
+  (since 2026-12-05) — a button press in the GoPro app does. `forgetBonds()` clears the namespace.
+- `gplog`: the boot counter that numbers lines in the link log.
+
+**The GoPro link log is `/ble.log` on FFat** (`gopro::linkLog()`, rotated to `/ble-old.log` at
+128 KB): boots with reset reason, every connect attempt, scan candidates, encryption errors, bond
+store changes, disconnect reasons, and the camera's firmware/serial per link. Read it FIRST when a
+link misbehaved: `python tools/pulllogs.py --port COM7 --ble --stdout`. Serial `BLEINFO` prints
+the link state now.
 
 The shot counter writes on
 **every single event** — the power button is PMIC-wired, so there is no shutdown callback to save

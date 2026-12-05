@@ -34,28 +34,45 @@ void begin();          // start the BLE stack
 void end();            // disconnect and stop the stack (frees the radio)
 
 void connect();        // async: scan, connect, bond, discover
-void disconnect();     // stops until the next connect(), INCLUDING across a
-                       // reboot (reconnecting would wake the camera); the
+void disconnect();     // stops auto-reconnect until the next connect(); the
                        // saved camera is kept
 void forgetBonds();    // clears stored pairings AND the saved camera; needed to
                        // pair a different camera
 
-// Call once from setup(). If a camera was saved by an earlier link, brings the
-// stack up and starts reconnecting to it in the background straight away -
-// whichever app is open. Returns false (and does nothing) if none is saved,
-// or if the last thing done was an explicit disconnect().
+// Call once from setup(), after FFat is mounted. Starts the persistent link
+// log (/ble.log - see "Link log" below) with a boot line: boot number, reset
+// reason, the saved camera. Does NOT touch the radio.
 //
-// NOTE reconnecting WAKES the camera: a powered-off HERO11 still listens on
-// BLE and a connect turns it on. Good at the rink, which is why it is on by
-// default; disconnect() is the way to leave the camera off.
-// Once a camera is saved, connect attempts accept only that camera.
-bool startIfPaired();
+// THE DEVICE DOES NOT CONNECT AT POWER-ON (changed 2026-12-05). It used to,
+// and reconnecting WAKES a powered-off HERO11, so every device power-up
+// switched the camera on. Connecting is now always a button press in the
+// GoPro app. Once a link has succeeded, a drop mid-game still reconnects by
+// itself until disconnect() or a power-off.
+// Once a camera is saved, connect attempts accept only that camera (or one
+// advertising its saved name - see the scan in gopro.cpp).
+void bootLog();
 bool hasSavedCamera();
 
-// True after the saved camera refused to encrypt with us - it lost its key,
-// or the keys disagree. The fix is on the CAMERA: put it in pairing mode, and
-// the background reconnect pairs fresh within one retry. Cleared on success.
+// True when the camera will not take us back and retrying as-is will not fix
+// it: it refused to encrypt (lost its key, or the keys disagree), or it was
+// seen but refused 3 attempts in a row. The fix is on the CAMERA: put it in
+// pairing mode (Connections > Connect Device), and the next attempt pairs
+// fresh. NOT "Reset Connections" - that also unpairs the phone. Cleared on
+// success.
 bool needsPairing();
+
+// --- Link log ---------------------------------------------------------------
+// Everything the link does, appended to /ble.log on FFat so a failure at the
+// rink can be read afterwards: boots and reset reasons, each connect attempt
+// and how it ended, scan candidates, encryption results and error codes, bond
+// store changes, disconnect reasons and link durations, and the camera's
+// model / firmware / serial on each link. Rotates to /ble-old.log at 128 KB.
+// Pull it with: python tools/pulllogs.py --port COM7 --ble
+// Lines are also echoed to serial as "[gopro] ...".
+void linkLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+
+// USB serial "BLEINFO": the saved camera, bond store and link state, now.
+void serialInfo();
 
 State       state();
 const char* stateText();

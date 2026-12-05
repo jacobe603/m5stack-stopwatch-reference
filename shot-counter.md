@@ -370,9 +370,11 @@ power button mid-game, nothing was tagged until someone opened the GoPro app and
 **Built:**
 - **Saved camera.** NVS namespace `gopro` holds `addr`, `type` and `name`. It is written on a
   successful link, only when something changed, and cleared by `forgetBonds()`.
-- **Connect at power-on.** `setup()` calls `gopro::startIfPaired()`. With a camera saved, this
-  brings the stack up and fires the first connect on the next `service()` call, whichever app is
-  open.
+- **Connect at power-on: REMOVED 2026-12-05.** The user asked for this after the link failed
+  mid-game: connecting wakes a powered-off camera, so every StopWatch power-up switched the camera
+  on. Now `setup()` only writes a boot line to `/ble.log`. A press of either button in the GoPro
+  app connects. After a link has succeeded, a drop still reconnects automatically every 20 s
+  until disconnect or power-off.
 - **The GoPro app no longer calls `end()` on exit while auto-reconnect is armed.** Leaving the
   screen used to stop reconnect attempts silently, including after a mid-game drop.
 - **Not-connected screen.** It says "reconnecting automatically / turn the camera on" instead of
@@ -392,9 +394,8 @@ See `lessons-learned.md`.
 **Reconnecting wakes the camera.** A powered-off HERO11 keeps BLE listening, and the device's
 connect turns it back on (seen 2026-11-20). At the rink that is a feature, because a camera
 switched off by accident comes back. It also means the camera cannot be left off while the
-device is on. So an explicit **disconnect (hold left in the GoPro app) persists across reboots**
-(NVS `gopro/paused`), and the GoPro screen shows "auto-connect paused / LEFT to reconnect". An
-explicit connect lifts it, and Forget clears it.
+device is on. The persisted "paused" flag that handled this at boot is gone (2026-12-05), along with
+connect-at-power-on. Hold left still stops in-session auto-reconnect.
 
 **Open question:** while linked and idle, the camera battery fell about 0.6% a minute (65% to 57%
 in 13 min). That is faster than while recording earlier. It may be the 3 s keep-alive holding the

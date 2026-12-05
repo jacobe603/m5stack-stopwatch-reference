@@ -10,7 +10,10 @@
 // and this app becomes the place you pair and check the link.
 //
 // Controls:
-//   BtnA click -> HiLight tag  (or connect, when not linked)
+//   EITHER click, not linked -> connect. The device does not connect at
+//                 power-on (that woke a powered-off camera every time), so this
+//                 press is how every period starts.
+//   BtnA click -> HiLight tag
 //   BtnB click -> HiLight tag while the camera is recording, otherwise START
 //   BtnA hold  -> disconnect
 //   BtnB hold  -> forget bonds (needed before re-pairing a camera)
@@ -182,16 +185,18 @@ void draw() {
     // Not a range or power problem - the camera refused our key, so retrying
     // as-is will never work. The fix is on the camera; once it is in pairing
     // mode the background reconnect pairs fresh on its next attempt.
-    ui::text("camera forgot this device", 210, ui::COL_WARN, &fonts::Font2, 1);
+    // Pairing mode, NOT Reset Connections: that also unpairs the phone, and
+    // pairing mode is enough for the next attempt to pair fresh.
+    ui::text("camera is refusing this device", 210, ui::COL_WARN, &fonts::Font2, 1);
     ui::text("put camera in pairing mode", 234, 0x39C7, &fonts::Font2, 1);
     ui::text("Connections >", 262, 0x39C7, &fonts::Font2, 1);
     ui::text("Connect Device", 284, 0x39C7, &fonts::Font2, 1);
   } else if (gopro::hasSavedCamera() && !gopro::autoReconnectEnabled() &&
              st != gopro::SCANNING && st != gopro::CONNECTING && st != gopro::SECURING) {
-    // Known camera, deliberately disconnected - and that sticks across a
-    // reboot, because reconnecting would wake the camera.
-    ui::text("auto-connect paused", 210, 0x39C7, &fonts::Font2, 1);
-    ui::text("LEFT to reconnect", 234, 0x39C7, &fonts::Font2, 1);
+    // Known camera, not connected this power-on (or disconnected by hand).
+    // Nothing happens until a button is pressed: connecting wakes the camera.
+    ui::text("turn the camera on, then", 210, 0x39C7, &fonts::Font2, 1);
+    ui::text("press a button to connect", 234, 0x39C7, &fonts::Font2, 1);
   } else if (gopro::autoReconnectEnabled()) {
     // A camera we already know: no pairing mode needed, just a camera that is
     // on and in range. Saying "pairing mode" here sends you to the wrong menu.
@@ -230,7 +235,7 @@ void draw() {
                : "LEFT HILIGHT  RIGHT START",
              372, 0x39C7, &fonts::Font2, 1);
   } else {
-    ui::text("LEFT CONNECT  RIGHT FORGET", 372, 0x39C7, &fonts::Font2, 1);
+    ui::text("PRESS = CONNECT  HOLD R = FORGET", 372, 0x39C7, &fonts::Font2, 1);
   }
 
   ui::batteryArc();
@@ -256,14 +261,16 @@ void onLoop() {
                      st == gopro::SECURING);
 
   if (!busy) {
-    if (M5.BtnA.wasClicked()) {
-      if (st == gopro::READY) {
-        tagHilight();
-      } else {
+    if (st != gopro::READY) {
+      // Not linked: EITHER button connects. One press, whichever is under the
+      // thumb - this is how every period starts now.
+      if (M5.BtnA.wasClicked() || M5.BtnB.wasClicked()) {
         gopro::connect();
         ui::buzz(ui::BUZZ_TICK);
         g_dirty = true;
       }
+    } else if (M5.BtnA.wasClicked()) {
+      tagHilight();
     }
 
     if (M5.BtnB.wasClicked() && st == gopro::READY) {

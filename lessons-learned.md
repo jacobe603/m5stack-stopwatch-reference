@@ -712,3 +712,15 @@ column in the log is wrong for reconciling against video. Nothing on screen show
 
 **Rule:** look at the real output file, not just the serial log of the code that writes it. Fix
 with the WI-FI TIME app. A USB `SETTIME` command would avoid needing the configured network.
+
+### A failure at the rink left no trace, because every diagnostic went to serial
+
+The link failed during a game (2026-12). Resetting the camera's connections and re-pairing fixed
+it, but nothing recorded why. `gopro.cpp` printed disconnect reasons, encryption error codes and
+scan candidates, all to `Serial`, and nobody has a laptop on the bench. The saved camera's address
+had also changed (`da:8d:...` became `e7:fc:...`). The scan accepted only the saved address, so an
+address change alone was enough to lock the device out of its own camera.
+
+**Rule:** anything that can fail away from the desk writes its diagnostics to flash, not only to
+serial (`/ble.log`, `pulllogs.py --ble`). And a "stable" identifier from one test is a hypothesis.
+Keep a second key to match on (the camera's name), and log loudly when the first one moves.

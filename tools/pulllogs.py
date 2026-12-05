@@ -4,6 +4,7 @@
     python tools/pulllogs.py --port COM7 --latest       # copy the newest one
     python tools/pulllogs.py --port COM7 --all --out logs/
     python tools/pulllogs.py --port COM7 --file /shots-20261120-1530.csv
+    python tools/pulllogs.py --port COM7 --ble --stdout # the GoPro link log
 
 The SESSION LOGS app serves the same files over Wi-Fi, but only on the network
 in config.h - which a rink does not have. USB needs nothing configured and
@@ -137,6 +138,8 @@ def main():
     g.add_argument("--latest", action="store_true", help="copy the newest session")
     g.add_argument("--all", action="store_true", help="copy every session")
     g.add_argument("--file", help="copy this path, e.g. /shots-20261120-1530.csv")
+    g.add_argument("--ble", action="store_true",
+                   help="copy the GoPro link log (/ble.log, and /ble-old.log if present)")
     ap.add_argument("--out", default=".", help="directory to write into (default: here)")
     ap.add_argument("--stdout", action="store_true", help="print the file instead of saving")
     args = ap.parse_args()
@@ -146,17 +149,25 @@ def main():
     ser = open_port(args.port)
     try:
         files = list_files(ser)
-        if not (args.latest or args.all or args.file):
+        # --latest / --all mean SESSIONS; the link log lives beside them.
+        sessions = [f for f in files if f[0].startswith("/shots-")]
+        if not (args.latest or args.all or args.file or args.ble):
             for path, size in files:
                 print("%8d  %s" % (size, path))
             print("%d file(s)" % len(files))
             return
         if args.file:
             wanted = [args.file]
+        elif args.ble:
+            present = {p for p, _ in files}
+            # Old first, so --stdout prints the log in time order.
+            wanted = [p for p in ("/ble-old.log", "/ble.log") if p in present]
+            if not wanted:
+                sys.exit("no link log on the device (it starts with this firmware's first boot)")
         elif args.latest:
-            wanted = [files[-1][0]] if files else []
+            wanted = [sessions[-1][0]] if sessions else []
         else:
-            wanted = [p for p, _ in files]
+            wanted = [p for p, _ in sessions]
         if not wanted:
             sys.exit("no session files on the device")
         os.makedirs(args.out, exist_ok=True)

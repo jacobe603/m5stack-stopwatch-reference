@@ -140,6 +140,8 @@ void serviceScreenshot() {
       // Session logs over USB - see tools/pulllogs.py.
       else if (strcmp(buf, "LOGLIST") == 0) logfile::serialList();
       else if (strncmp(buf, "LOGCAT ", 7) == 0) logfile::serialCat(buf + 7);
+      // GoPro link state now: saved camera, bond store, key backup.
+      else if (strcmp(buf, "BLEINFO") == 0) gopro::serialInfo();
       n = 0;
     } else if (n < sizeof(buf) - 1) {
       buf[n++] = c;
@@ -312,15 +314,15 @@ void setup() {
   // at init() and cannot be changed afterwards.
   blecore::setName(BLE_DEVICE_NAME);
 
-  // Reconnect to the saved camera at power-on, in the background. The power
-  // button is PMIC-wired and a double-press mid-game turns the device off;
-  // without this, nothing is tagged after it comes back until someone opens
-  // the GoPro app and presses connect.
-  gopro::startIfPaired();
+  // Boot line in /ble.log (boot number, reset reason, saved camera). No
+  // connect: the device used to reconnect at power-on, which woke a
+  // powered-off camera on every power-up. Connecting is a button press in the
+  // GoPro app now (2026-12-05).
+  gopro::bootLog();
 
   // Boot straight into the GoPro app rather than the launcher: pairing and
-  // starting the camera is the first thing done at the rink, and opening the
-  // app is what brings the BLE stack up. loop() performs the switch.
+  // starting the camera is the first thing done at the rink, and one press
+  // there connects. loop() performs the switch.
   requestApp(&APP_GOPRO);
 }
 
