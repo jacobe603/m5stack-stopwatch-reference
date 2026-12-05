@@ -88,6 +88,26 @@ void text(const char* s, int y, uint16_t color, const lgfx::IFont* font, uint8_t
   M5.Display.drawString(s, CX, y);
 }
 
+void buttonHints(const char* left, const char* right, int y, const lgfx::IFont* font) {
+  const bool hasL = left && left[0];
+  const bool hasR = right && right[0];
+  if (!hasL && !hasR) return;
+  if (!hasR) { text(left,  y, COL_BTN_A, font, 1); return; }
+  if (!hasL) { text(right, y, COL_BTN_B, font, 1); return; }
+
+  M5.Display.setFont(font);
+  M5.Display.setTextSize(1);
+  constexpr int GAP = 20;   // px between the two labels
+  const int wl = M5.Display.textWidth(left);
+  const int wr = M5.Display.textWidth(right);
+  const int x0 = CX - (wl + GAP + wr) / 2;
+  M5.Display.setTextDatum(middle_left);
+  M5.Display.setTextColor(COL_BTN_A, COL_BG);
+  M5.Display.drawString(left, x0, y);
+  M5.Display.setTextColor(COL_BTN_B, COL_BG);
+  M5.Display.drawString(right, x0 + wl + GAP, y);
+}
+
 void bigNumber(const char* s, int y, uint16_t color, uint8_t size) {
   // Font7 is the 48px seven-segment face: digits, colon, period, minus only.
   text(s, y, color, &fonts::Font7, size);

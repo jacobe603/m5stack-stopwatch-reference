@@ -15,7 +15,7 @@ char g_path[48] = "";
 // file has gone missing - see the note there.
 const char* CSV_HEADER =
     "utc,local,session_clock,session_ms,goalie,event,"
-    "saves,goals,poss_us_ms,poss_them_ms,tag_id,tag\r\n";
+    "saves,goals,poss_us_ms,poss_them_ms,tag_id,tag,boot,sent_ms,shot\r\n";
 
 // Both stamps for one instant. Taking them from a single time(nullptr) matters:
 // two calls could straddle a second boundary and put a row's UTC and local
@@ -96,14 +96,18 @@ bool append(const char* path, const Event& e) {
   char tagId[12];
   if (e.tagId == 0) tagId[0] = '\0'; else snprintf(tagId, sizeof(tagId), "%lu", (unsigned long)e.tagId);
 
+  char sent[12];
+  if (e.sentMs == 0) sent[0] = '\0'; else snprintf(sent, sizeof(sent), "%lu", (unsigned long)e.sentMs);
+
   const uint32_t sec = e.sessionMs / 1000;
-  f.printf("%s,%s,%02u:%02u,%u,%s,%s,%s,%s,%u,%u,%s,%s\r\n",
+  f.printf("%s,%s,%02u:%02u,%u,%s,%s,%s,%s,%u,%u,%s,%s,%lu,%s,%s\r\n",
            utc, local,
            (unsigned)(sec / 60), (unsigned)(sec % 60), (unsigned)e.sessionMs,
            e.goalie, e.type,
            sv, ga,
            (unsigned)e.possUsMs, (unsigned)e.possThemMs,
-           tagId, e.tag ? e.tag : "");
+           tagId, e.tag ? e.tag : "",
+           (unsigned long)e.boot, sent, e.shot ? e.shot : "");
   f.close();
   return true;
 }

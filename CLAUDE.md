@@ -140,6 +140,16 @@ virgin partition needs formatting, and that cost must not land on the first save
 file per session, closed after every write. `app_logs.cpp` serves them over Wi-Fi. Rows carry both
 UTC and local time: the RTC stores UTC, video files are stamped local.
 
+**The device clock is set from the GoPro on every link** (2026-12-05, `gopro.cpp`
+`readCameraClock()`): command `0x10` Get Local Date Time. The camera's LOCAL time is converted to
+UTC through the device's own `TZ_POSIX`, and the RTC is written on the loop task. So the CSV's
+`local` column and the camera's file timestamps come from one clock. It only changes the clock when
+they differ by 2 s or more. Every reading goes into `/ble.log` with the raw bytes. **Verified on the
+HERO11 on 2026-12-05:** the reply was `0A 07EA 0C 05 0B 05 29 FED4 01` = length byte, then
+2026-12-05 11:05:41, then a big-endian UTC offset of -300 min with DST=1. That offset is WRONG for
+December in US Central (it should be -360, no DST), but the local time matched the PC to the
+second. Use the camera's local time; never trust its offset.
+
 **Two clock traps, both of which shipped and corrupted timestamps.** `setenv("TZ",…)` + `tzset()`
 must come **after** `M5.Rtc.setSystemTimeFromRtc()` — that function forces `TZ=GMT0` and restores
 the old value without calling `tzset()`, so setting TZ first silently does nothing. And never infer
@@ -396,6 +406,12 @@ Set by the launcher, followed by every app:
 | `BtnB` click (right / forefinger) | secondary action |
 | `BtnB` hold | undo the secondary action |
 | **Both buttons held ~1 s** | **back to the launcher** |
+
+**On-screen button hints use the keys' own colours:** LEFT is marigold (`ui::COL_BTN_A`), RIGHT
+periwinkle (`ui::COL_BTN_B`), defined once in `ui.h`. Draw any "which button does what" line with
+`ui::buttonHints(left, right, y)`, never `ui::text()` with a colour picked locally, so a change in
+`ui.h` reaches every app. Keep the words LEFT / RIGHT in the label, so a hint never depends on
+colour alone.
 
 Both-buttons-to-exit matches the factory firmware, so it is already familiar. It has one
 consequence apps must respect: forming the chord also crosses each button's individual hold

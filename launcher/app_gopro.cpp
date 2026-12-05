@@ -155,7 +155,9 @@ void draw() {
     } else {
       n += snprintf(h + n, sizeof(h) - n, "   --h--m LEFT");
     }
-    ui::text(h, 182, gopro::healthLow() ? ui::COL_WARN : ui::COL_DIM, &fonts::Font2, 1);
+    // Font4 and white, not Font2 grey: read at arm's length in a rink, this was
+    // too small to see (user, 2026-12-05).
+    ui::text(h, 184, gopro::healthLow() ? ui::COL_WARN : ui::COL_TEXT, &fonts::Font4, 1);
   }
 
   if (st == gopro::READY) {
@@ -230,12 +232,13 @@ void draw() {
   }
 
   if (st == gopro::READY) {
-    ui::text(gopro::recording() == gopro::REC_ACTIVE
-               ? "EITHER BUTTON = HILIGHT"
-               : "LEFT HILIGHT  RIGHT START",
-             372, 0x39C7, &fonts::Font2, 1);
+    if (gopro::recording() == gopro::REC_ACTIVE) {
+      ui::buttonHints("LEFT HILIGHT", "RIGHT HILIGHT", 372);   // either one tags
+    } else {
+      ui::buttonHints("LEFT HILIGHT", "RIGHT START", 372);
+    }
   } else {
-    ui::text("PRESS = CONNECT  HOLD R = FORGET", 372, 0x39C7, &fonts::Font2, 1);
+    ui::buttonHints("LEFT CONNECT", "RIGHT CONNECT / HOLD FORGET", 372);
   }
 
   ui::batteryArc();

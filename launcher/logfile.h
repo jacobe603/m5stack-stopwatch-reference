@@ -49,6 +49,18 @@ struct Event {
   // writes empty fields.
   uint32_t    tagId;
   const char* tag;
+  // Device time, for matching tags to the HiLights in the footage by their
+  // GAPS (see shot-counter.md, "Matching tags to footage"). sent_ms is millis()
+  // when the HiLight was sent - on the shot row and on its TAG row alike - or,
+  // for an untagged shot (no-link), when the shot was logged. 0 = empty: clock
+  // rows carry none. millis() restarts at every power-on, so `boot` says which
+  // power-on it counts from; gaps are only meaningful within one boot.
+  uint32_t    sentMs;
+  uint32_t    boot;
+  // SAVE or GOAL on every row about a shot - the shot itself, its TAG row and
+  // a removal - so a confirmed TAG row alone says what its HiLight marks,
+  // without joining back to the shot row. "" / nullptr on clock rows.
+  const char* shot;
 };
 
 // Creates a file named for the current local time, writes the header row, and

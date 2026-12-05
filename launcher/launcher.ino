@@ -224,7 +224,7 @@ void drawLauncher() {
   snprintf(pos, sizeof(pos), "%d / %d", g_sel + 1, APP_COUNT);
   ui::text(pos, 300, 0x39C7, &fonts::Font2, 1);
 
-  ui::text("LEFT OPEN   RIGHT NEXT", 350, 0x39C7, &fonts::Font2, 1);
+  ui::buttonHints("LEFT OPEN", "RIGHT NEXT", 350);
   ui::text("OR SLIDE THE RIM", 374, 0x2124, &fonts::Font2, 1);
 
   ui::batteryArc();

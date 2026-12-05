@@ -36,6 +36,17 @@ constexpr uint16_t COL_GOAL   = 0xF800;  // red
 constexpr uint16_t COL_ACCENT = 0x05BF;  // cyan
 constexpr uint16_t COL_WARN   = 0xFD20;  // amber
 
+// --- Physical button colours ------------------------------------------------
+// THE one place the on-screen button colours are defined. The keys are
+// coloured on the device: LEFT (BtnA, G2, KEYA) is marigold, RIGHT (BtnB, G1,
+// KEYB) periwinkle. Any text that tells you which button to press is drawn in
+// that button's colour, so it matches the key under your finger - use
+// buttonHints() below rather than ui::text() with a colour of your own, and a
+// change here reaches every app. The words LEFT / RIGHT stay in the text too,
+// so a hint never depends on colour alone.
+constexpr uint16_t COL_BTN_A = 0xED04;  // marigold   #EAA221 - LEFT button
+constexpr uint16_t COL_BTN_B = 0x8CDF;  // periwinkle #8F99FB - RIGHT button
+
 // --- Haptics ---------------------------------------------------------------
 // The vibration motor is verified working (M5IOE1 PWM1 on IO9). It is the only
 // feedback channel that reads without looking at the screen, so every logged
@@ -66,6 +77,13 @@ void clear(uint16_t color = COL_BG);
 
 // Centred text using the middle_center datum. `size` multiplies the font.
 void text(const char* s, int y, uint16_t color, const lgfx::IFont* font, uint8_t size = 1);
+
+// A button-hint line: the left button's label in COL_BTN_A, the right's in
+// COL_BTN_B, centred as a pair on row y. Pass nullptr (or "") for either side
+// to draw a one-button hint, centred on its own. Labels name the button
+// ("LEFT DIMMER", "HOLD RIGHT = FORGET").
+void buttonHints(const char* left, const char* right, int y,
+                 const lgfx::IFont* font = &fonts::Font2);
 
 // Big 7-segment numerals (digits, colon, period and minus only).
 void bigNumber(const char* s, int y, uint16_t color, uint8_t size = 3);

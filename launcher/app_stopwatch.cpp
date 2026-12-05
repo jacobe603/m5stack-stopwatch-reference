@@ -83,8 +83,8 @@ void draw() {
     ui::text(label, 300, ui::COL_ACCENT, &fonts::Font2, 1);
     ui::bigNumber(lapbuf, 340, ui::COL_ACCENT, 1);
   } else {
-    ui::text("LEFT START/STOP  RIGHT LAP", 320, 0x39C7, &fonts::Font2, 1);
-    ui::text("HOLD LEFT TO RESET", 350, 0x39C7, &fonts::Font2, 1);
+    ui::buttonHints("LEFT START/STOP", "RIGHT LAP", 320);
+    ui::buttonHints("HOLD LEFT TO RESET", nullptr, 350);
   }
 
   ui::batteryArc();

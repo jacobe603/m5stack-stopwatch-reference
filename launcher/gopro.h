@@ -94,7 +94,14 @@ bool        isReady();
 // this file. For HiLight, wait for hilightAck() below.
 // Tag the current moment - the one that matters here. Pass tagId to have THIS
 // tag's answer reported by takeTagResult(); it receives a fresh id (never 0).
-bool hilight(uint32_t* tagId = nullptr);
+// sentMs receives millis() at the moment the tag was queued - the same instant
+// the camera's marker lands on, give or take the BLE latency. The session CSV
+// logs it so video software can match tag GAPS to HiLight gaps (shot-counter.md).
+bool hilight(uint32_t* tagId = nullptr, uint32_t* sentMs = nullptr);
+
+// This power-on's number (NVS, counted by bootLog()). millis() restarts on
+// every power-on, so a device time means nothing without it.
+uint32_t bootNumber();
 bool startRecording();      // Set Shutter ON. Never OFF - see above.
 bool sleep();               // put the camera to sleep
 
@@ -137,6 +144,7 @@ struct TagResult {
   uint32_t id;
   Ack      result;
   uint8_t  status;
+  uint32_t sentMs;   // millis() when it was sent - same value hilight() returned
 };
 bool takeTagResult(TagResult& out);
 

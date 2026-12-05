@@ -5,7 +5,9 @@
 #include "logfile.h"
 
 #include <FFat.h>
+#include <M5Unified.h>
 #include <NimBLEDevice.h>
+#include <sys/time.h>
 #include <Preferences.h>
 #include <esp_system.h>
 #include <stdarg.h>
@@ -205,6 +207,21 @@ const uint8_t TLV_REG_ALL_STATUS[]   = { 0x01, QUERY_REG_STATUS };
 //   something change on the camera" has an answer: a firmware update, or a
 //   different camera answering at the saved address.
 const uint8_t TLV_GET_HW_INFO[] = { 0x01, CMD_GET_HW_INFO };
+
+// Get Local Date Time (OpenGoPro BLE query docs, command 0x10): the camera's
+// clock as LOCAL time, plus its UTC offset in minutes and a DST flag. Read on
+// every link and copied into the device clock, so the session CSV and the
+// camera's file timestamps come from ONE clock. The phone app sets the camera's
+// clock; the device's RTC had drifted to year 2000. The reply's layout is from
+// the docs, not yet seen on this camera, so the raw bytes are logged too.
+constexpr uint8_t CMD_GET_LOCAL_TIME = 0x10;
+const uint8_t TLV_GET_LOCAL_TIME[] = { 0x01, CMD_GET_LOCAL_TIME };
+volatile bool g_dtOk  = false;      // set by the response handler
+uint8_t       g_dtRaw[16];
+uint8_t       g_dtLen = 0;
+volatile bool   g_clockPending = false;   // worker -> loop task: apply g_clockTo
+time_t          g_clockTo      = 0;
+constexpr long  CLOCK_SET_MIN_DIFF_S = 2;  // the camera only gives whole seconds
 constexpr int      HW_READY_TRIES   = 12;
 constexpr uint32_t HW_READY_WAIT_MS = 250;
 volatile bool g_hwOk = false;        // set by the response handler (NimBLE task)
@@ -259,8 +276,18 @@ int effStorage() {
   const int s = g_storage;
   return s == STORAGE_BUSY ? -1 : s;
 }
+// A second form of the same lie, seen 2026-12-05 (/ble.log boot 8): a camera
+// WOKEN by our connect reported card OK (33 = 0) and 0 s of video in its first
+// reply, and buzzed a "5 minutes left" alert. Exactly 0 in the first 15 s of a
+// link is "not known yet". A genuinely full card reports 33 = 1, which alerts
+// on its own.
+uint32_t g_linkUpAt = 0;
+constexpr uint32_t VIDEO_SETTLE_MS = 15000;
 int32_t effVideo() {
-  return g_storage == 0 ? (int32_t)g_videoS : -1;
+  if (g_storage != 0) return -1;
+  const int32_t v = g_videoS;
+  if (v == 0 && millis() - g_linkUpAt < VIDEO_SETTLE_MS) return -1;
+  return v;
 }
 
 void resetHealth() {
@@ -339,7 +366,7 @@ void resolve(const Pending& p, Ack a, uint8_t status) {
     g_resHead = (g_resHead + 1) % TAGQ;
     g_resN--;
   }
-  g_res[(g_resHead + g_resN) % TAGQ] = {p.id, a, status};
+  g_res[(g_resHead + g_resN) % TAGQ] = {p.id, a, status, p.sentAt};
   g_resN++;
 }
 
@@ -510,8 +537,11 @@ constexpr int REFUSED_HINT = 3;
 // Link bookkeeping for the log.
 uint32_t g_attempt        = 0;
 bool     g_attemptByUser  = false;
-uint32_t g_linkUpAt       = 0;
 uint32_t g_keepAliveFails = 0;
+
+// HCI "remote user terminated", as NimBLE reports it (0x200 + 0x13). Seen
+// on the HERO11 when its power button turns it off (/ble.log, 2026-12-05).
+constexpr int REASON_CAMERA_ENDED = 0x213;
 
 const char* reasonText(int r) {
   switch (r) {
@@ -568,9 +598,22 @@ class ClientCB : public NimBLEClientCallbacks {
       g_hiFailEvt = true;
     }
     if (g_state == READY) {
-      snprintf(g_error, sizeof(g_error), "link dropped (%d)", reason);
       g_state = IDLE;
       g_linkLost = true;   // consumed once by the launcher, becomes an alert buzz
+      if (reason == REASON_CAMERA_ENDED) {
+        // The camera closed the link itself: its power button, or sleep. Do
+        // NOT auto-reconnect - a connect wakes a powered-off HERO11, and on
+        // 2026-12-05 the device turned the camera back on 10 s after it was
+        // switched off between periods. Wait for a button press instead.
+        // The alert buzz still fires: a camera that shuts ITSELF down
+        // (battery, heat) ends the link the same way, and that must be felt.
+        // Out of range / battery pulled (0x208) is unaffected and retries.
+        g_autoReconnect = false;
+        setError("camera turned off - press to connect");
+        linkLog("camera ended the link: auto-reconnect off until a button press");
+      } else {
+        snprintf(g_error, sizeof(g_error), "link dropped (0x%X)", reason);
+      }
     }
   }
 
@@ -689,6 +732,14 @@ void handleCommandResp(const uint8_t* m, size_t n) {
   // Hardware info: a run of [len][value] fields - model number, model name,
   // board type, firmware, serial, AP SSID, AP MAC (OpenGoPro GetHardwareInfo).
   // Only stored here; the connect worker logs it (no NVS from this task).
+  if (m[0] == CMD_GET_LOCAL_TIME) {
+    if (m[1] != 0) return;
+    g_dtLen = (uint8_t)((n - 2) < sizeof(g_dtRaw) ? (n - 2) : sizeof(g_dtRaw));
+    memcpy(g_dtRaw, m + 2, g_dtLen);
+    g_dtOk = true;
+    return;
+  }
+
   if (m[0] == CMD_GET_HW_INFO) {
     if (m[1] != 0) return;   // not ready yet - the worker polls again
     char* dst[] = { nullptr, g_hwModel, nullptr, g_hwFw, g_hwSerial };
@@ -920,6 +971,80 @@ void logCameraIdentity(int tries) {
   p.end();
 }
 
+// Ask the camera for its clock and queue it for the device clock (applied by
+// service() on the loop task - the RTC shares the I2C bus with touch and the
+// IMU, which the loop owns). Runs on the connect worker, after READY.
+//
+// The camera's LOCAL time is what is copied, converted to UTC through the
+// device's own TZ rule (config.h). Not through the camera's offset/DST bytes:
+// the point is that the device's local column equals the camera's local
+// timestamps, and GoPro has open bugs about how it applies UTC/DST
+// (OpenGoPro issue #479). The camera's offset is logged for comparison.
+void readCameraClock() {
+  g_dtOk = false;
+  write(g_chrCmd, TLV_GET_LOCAL_TIME, sizeof(TLV_GET_LOCAL_TIME));
+  for (int w = 0; w < 40 && !g_dtOk; w++) vTaskDelay(pdMS_TO_TICKS(25));
+  if (!g_dtOk) {
+    linkLog("clock: camera did not answer Get Local Date Time");
+    return;
+  }
+  char hex[3 * sizeof(g_dtRaw) + 1];
+  int h = 0;
+  for (uint8_t i = 0; i < g_dtLen; i++) h += snprintf(hex + h, sizeof(hex) - h, "%02X", g_dtRaw[i]);
+
+  // Docs: [response_length][year u16][month][day][hour][min][sec][offset i16][is_dst].
+  // Accept it with or without the leading length byte.
+  const uint8_t* d = g_dtRaw;
+  uint8_t len = g_dtLen;
+  if (len >= 8 && d[0] == len - 1) { d++; len--; }
+  if (len < 7) {
+    linkLog("clock: reply too short (%u bytes: %s)", (unsigned)g_dtLen, hex);
+    return;
+  }
+  struct tm t{};
+  t.tm_year  = ((d[0] << 8) | d[1]) - 1900;
+  t.tm_mon   = d[2] - 1;
+  t.tm_mday  = d[3];
+  t.tm_hour  = d[4];
+  t.tm_min   = d[5];
+  t.tm_sec   = d[6];
+  t.tm_isdst = -1;   // let the TZ rule decide
+  const int offMin = (len >= 9) ? (int16_t)((d[7] << 8) | d[8]) : 0;
+  const int dst    = (len >= 10) ? d[9] : -1;
+
+  if (t.tm_year + 1900 < 2025 || t.tm_year + 1900 > 2099 || t.tm_mon < 0 || t.tm_mon > 11) {
+    linkLog("clock: camera time implausible (%s) - device clock left alone", hex);
+    return;
+  }
+  const time_t epoch = mktime(&t);
+  linkLog("clock: camera %04d-%02d-%02d %02d:%02d:%02d local (offset %d min, dst %d) raw %s",
+          d[0] << 8 | d[1], d[2], d[3], d[4], d[5], d[6], offMin, dst, hex);
+  g_clockTo = epoch;
+  g_clockPending = true;
+}
+
+// Loop task: apply a camera time queued by readCameraClock().
+void applyCameraClock() {
+  if (!g_clockPending) return;
+  g_clockPending = false;
+  const time_t before = time(nullptr);
+  const long diff = (long)(g_clockTo - before);
+  if (diff > -CLOCK_SET_MIN_DIFF_S && diff < CLOCK_SET_MIN_DIFF_S) {
+    linkLog("clock: device already matches the camera (%+lds)", diff);
+    return;
+  }
+  struct timeval tv = { g_clockTo, 0 };
+  settimeofday(&tv, nullptr);
+  struct tm utc;
+  gmtime_r(&g_clockTo, &utc);
+  M5.Rtc.setDateTime(&utc);   // the RTC holds UTC - see CLAUDE.md, clock traps
+  struct tm was;
+  localtime_r(&before, &was);
+  char w[24];
+  strftime(w, sizeof(w), "%Y-%m-%d %H:%M:%S", &was);
+  linkLog("clock: device set from camera (was %s local, off by %+lds)", w, diff);
+}
+
 // Shared tail: secure the link and resolve characteristics. Used by both the
 // direct reconnect and the full scan path, so the security step cannot be
 // accidentally skipped on one of them.
@@ -1047,6 +1172,7 @@ bool secureAndDiscover() {
   if (!write(g_chrQuery, TLV_REG_STATUSES, sizeof(TLV_REG_STATUSES))) {
     linkLog("status registration write failed");
   }
+  readCameraClock();
 #if GOPRO_PROBE
   Serial.println("[gp] --- probe: all statuses ---");
   write(g_chrQuery, TLV_GET_ALL_STATUS, sizeof(TLV_GET_ALL_STATUS));
@@ -1322,6 +1448,7 @@ void serialInfo() {
 
 bool hasSavedCamera() { return g_havePeerAddr; }
 bool needsPairing()   { return g_needsPairing; }
+uint32_t bootNumber()  { return g_boot; }
 
 void end() {
   if (!g_stackUp) return;
@@ -1351,7 +1478,15 @@ void connect() {
 void disconnect() {
   // An explicit disconnect must stick. Without clearing this, service() would
   // reconnect within seconds and the button would appear not to work.
-  linkLog("user: disconnect (was %s)", stateText());
+  // The link summary is written HERE for a user disconnect: by the time the
+  // disconnect callback runs, the state is no longer READY and it would not.
+  if (g_state == READY) {
+    linkLog("user: disconnect; link was up %lus, tags ok %lu, keepalive fails %lu",
+            (unsigned long)((millis() - g_linkUpAt) / 1000), (unsigned long)g_hiOk,
+            (unsigned long)g_keepAliveFails);
+  } else {
+    linkLog("user: disconnect (was %s)", stateText());
+  }
   g_autoReconnect = false;
   g_linkLost = false;
   if (g_client && g_client->isConnected()) g_client->disconnect();
@@ -1389,7 +1524,9 @@ const char* lastError() { return g_error; }
 const char* stateText() {
   switch (g_state) {
     case OFF:        return "OFF";
-    case IDLE:       return "READY TO PAIR";
+    // A known camera is not "ready to pair" - that sends you to the camera's
+    // pairing menu, which is the wrong fix for a camera that is merely off.
+    case IDLE:       return g_havePeerAddr ? "NOT CONNECTED" : "READY TO PAIR";
     case SCANNING:   return "SCANNING";
     case CONNECTING: return "CONNECTING";
     case SECURING:   return "PAIRING";
@@ -1399,14 +1536,16 @@ const char* stateText() {
   return "?";
 }
 
-bool hilight(uint32_t* tagId) {
+bool hilight(uint32_t* tagId, uint32_t* sentMs) {
   // Queued BEFORE the write, for the same reason PENDING is stamped first
   // below: the answer can arrive before writeValue() returns.
   portENTER_CRITICAL(&g_tagMux);
   const uint32_t id = ++g_tagSeq;
-  pendPush({id, millis(), tagId != nullptr});
+  const uint32_t sentAt = millis();
+  pendPush({id, sentAt, tagId != nullptr});
   portEXIT_CRITICAL(&g_tagMux);
   if (tagId) *tagId = id;
+  if (sentMs) *sentMs = sentAt;
 
   // PENDING is stamped BEFORE the write, not after. write() is a blocking
   // write-with-response, and the NimBLE host task runs at a higher priority
@@ -1494,6 +1633,7 @@ bool takeHealthAlertEvent() {
 }
 
 void service() {
+  applyCameraClock();   // before flushLog, so its line goes out this pass
   flushLog();   // first, and whatever the link is doing - see "Link log"
   if (!g_stackUp || g_taskBusy) return;
 

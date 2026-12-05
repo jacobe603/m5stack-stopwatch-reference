@@ -196,7 +196,9 @@ void resetSession() {
 // rather than starting a second file for it.
 
 void logRow(const char* type, const char* goalie, int32_t sv, int32_t ga,
-            uint32_t tagId = 0, const char* tag = "") {
+            uint32_t tagId = 0, const char* tag = "", uint32_t sentMs = 0,
+            const char* shot = "") {
+  const uint32_t boot = gopro::bootNumber();
   // The file is created lazily, at the first thing worth recording, so idly
   // opening the app never leaves an empty session behind.
   if (!g_logPath[0]) {
@@ -204,15 +206,54 @@ void logRow(const char* type, const char* goalie, int32_t sv, int32_t ga,
     if (!p[0]) return;                      // no filesystem - counting goes on
     strncpy(g_logPath, p, sizeof(g_logPath) - 1);
     prefs.putString("logf", g_logPath);
-    logfile::append(g_logPath, {"START", "-", 0, -1, -1, 0, 0, 0, ""});
+    logfile::append(g_logPath, {"START", "-", 0, -1, -1, 0, 0, 0, "", 0, boot, ""});
   }
   possFlush();   // so the possession columns are current as of this row
   logfile::append(g_logPath, {type, goalie, elapsedNow(), sv, ga,
                               g_st.possMs[POSS_US], g_st.possMs[POSS_THEM],
-                              tagId, tag});
+                              tagId, tag, sentMs, boot, shot});
 }
 
 inline const char* teamName(uint8_t t) { return t == TEAM_HOME ? "HOME" : "OPP"; }
+inline const char* shotName(uint8_t type) { return type == EV_SAVE ? "SAVE" : "GOAL"; }
+
+// Recent shots, in RAM, so the camera's answer (a TAG row) and an undo (a
+// *_REMOVED row) can each name the shot they belong to: its goalie, SAVE or
+// GOAL, and its tag_id. Without this a TAG row only had a tag_id to join on,
+// and an undone GOAL's HiLight - which stays in the video - had nothing
+// tying the removal to it, so it would still read as a goal.
+//
+// RAM only, deliberately: answers arrive within 2 s and undos within seconds,
+// and keeping tag ids in Persist would mean a PERSIST_VERSION bump that
+// discards an in-progress game. After a power-off the list is empty, so an
+// undo of a shot from before it writes an empty tag_id - the software then
+// falls back to "the latest such shot for that goalie".
+struct RecentShot {
+  uint32_t tagId;    // 0 = shot had no tag (no link)
+  uint32_t sentMs;
+  uint8_t  type;
+  uint8_t  team;
+  bool     removed;
+};
+constexpr uint8_t RECENT_N = 16;
+RecentShot g_recent[RECENT_N];
+uint8_t    g_recentNext = 0, g_recentN = 0;
+
+void rememberShot(const RecentShot& s) {
+  g_recent[g_recentNext] = s;
+  g_recentNext = (g_recentNext + 1) % RECENT_N;
+  if (g_recentN < RECENT_N) g_recentN++;
+}
+
+// Newest first.
+RecentShot* findRecent(bool (*match)(const RecentShot&, uint32_t, uint8_t, uint8_t),
+                       uint32_t id, uint8_t type, uint8_t team) {
+  for (uint8_t k = 0; k < g_recentN; k++) {
+    RecentShot& s = g_recent[(g_recentNext + RECENT_N - 1 - k) % RECENT_N];
+    if (match(s, id, type, team)) return &s;
+  }
+  return nullptr;
+}
 
 // --- Event handling --------------------------------------------------------
 
@@ -265,8 +306,12 @@ void addEvent(uint8_t type) {
   uint32_t    tagId = 0;
   const char* tag   = "";
   bool        untagged = false;
+  // When the shot happened on the device clock. A sent tag overwrites it with
+  // the exact instant gopro.cpp queued the HiLight; an untagged shot keeps
+  // this, so video software can still place it between its tagged neighbours.
+  uint32_t    sentMs = millis();
   if (gopro::isReady()) {
-    if (!gopro::hilight(&tagId)) { tag = "send-failed"; tagId = 0; }
+    if (!gopro::hilight(&tagId, &sentMs)) { tag = "send-failed"; tagId = 0; }
     else tag = "sent";
   } else if (gopro::hasSavedCamera()) {
     tag = "no-link";
@@ -279,7 +324,8 @@ void addEvent(uint8_t type) {
   Serial.printf("[shots] %s tag %lu %s%s\n", type == EV_SAVE ? "SAVE" : "GOAL",
                 (unsigned long)tagId, tag[0] ? tag : "(no camera)", untagged ? " ALERT" : "");
   logRow(type == EV_SAVE ? "SAVE" : "GOAL", teamName(g_team),
-         g_st.saves[g_team], g_st.goals[g_team], tagId, tag);
+         g_st.saves[g_team], g_st.goals[g_team], tagId, tag, sentMs, shotName(type));
+  rememberShot({tagId, sentMs, type, g_team, false});
 
   ui::buzz(untagged ? ui::BUZZ_ALERT
                     : (type == EV_SAVE ? ui::BUZZ_TICK : ui::BUZZ_DOUBLE));
@@ -304,7 +350,15 @@ void serviceTagResults() {
       default:                  snprintf(tag, sizeof(tag), "timeout"); break;
     }
     Serial.printf("[shots] tag %lu -> %s\n", (unsigned long)r.id, tag);
-    logRow("TAG", "-", -1, -1, r.id, tag);
+    // Same sent_ms as its shot row: the TAG row is written when the answer
+    // arrives, but the marker in the video sits at the moment it was SENT.
+    // And the shot's goalie and SAVE/GOAL, so this row alone says what the
+    // marker means. A tag not in the recent list (none expected) keeps "-".
+    const RecentShot* s = findRecent(
+        [](const RecentShot& x, uint32_t id, uint8_t, uint8_t) { return x.tagId == id; },
+        r.id, 0, 0);
+    logRow("TAG", s ? teamName(s->team) : "-", -1, -1, r.id, tag, r.sentMs,
+           s ? shotName(s->type) : "");
   }
 }
 
@@ -331,8 +385,21 @@ void removeEvent(uint8_t type) {
   // Removals get their own row rather than editing the file. The log is an
   // append-only journal of what happened, including the corrections - a row
   // that quietly vanished would be impossible to reconcile against video.
+  //
+  // The row names the shot it undoes - its tag_id and sent_ms - because its
+  // HiLight is still in the video: the software must drop that marker (or
+  // relabel it), not the latest one that happens to be the same type. Same
+  // rule as the counter: the most recent un-removed shot of this type for
+  // this goalie.
+  RecentShot* s = findRecent(
+      [](const RecentShot& x, uint32_t, uint8_t ty, uint8_t tm) {
+        return !x.removed && x.type == ty && x.team == tm;
+      },
+      0, type, g_team);
+  if (s) s->removed = true;
   logRow(type == EV_SAVE ? "SAVE_REMOVED" : "GOAL_REMOVED", teamName(g_team),
-         g_st.saves[g_team], g_st.goals[g_team]);
+         g_st.saves[g_team], g_st.goals[g_team],
+         s ? s->tagId : 0, "", s ? s->sentMs : 0, shotName(type));
   ui::buzz(ui::BUZZ_LONG);
   ui::flash(ui::COL_WARN);
   g_dirty = true;
@@ -407,8 +474,8 @@ void drawPrompt() {
   ui::bigNumber(buf, 205, ui::COL_TEXT, 2);
   ui::text("SHOTS RECORDED", 262, ui::COL_DIM, &fonts::Font2, 1);
 
-  ui::text("LEFT   RESUME", 322, ui::COL_SAVE, &fonts::Font4, 1);
-  ui::text("RIGHT  NEW SESSION", 362, ui::COL_GOAL, &fonts::Font4, 1);
+  ui::buttonHints("LEFT   RESUME", nullptr, 322, &fonts::Font4);
+  ui::buttonHints(nullptr, "RIGHT  NEW SESSION", 362, &fonts::Font4);
   M5.Display.endWrite();
 }
 
@@ -422,7 +489,7 @@ void drawMain() {
   snprintf(clock, sizeof(clock), "%02u:%02u",
            (unsigned)(sec / 60), (unsigned)(sec % 60));
   ui::bigNumber(clock, 68, g_running ? ui::COL_DIM : ui::COL_WARN, 1);
-  if (!g_running) ui::text("PAUSED", 104, ui::COL_WARN, &fonts::Font2, 1);
+  if (!g_running) ui::text("PAUSED", 100, ui::COL_WARN, &fonts::Font2, 1);
 
   // HOME is always the big number, in the same place, whichever mode is live.
   // A layout that moved when you flipped the device would make a glance
@@ -469,7 +536,10 @@ void drawMain() {
         if (gopro::healthLow()) col = ui::COL_WARN;
         label = line;
       }
-      ui::text(label, 120, col, &fonts::Font2, 1);
+      // Font4, not Font2: the camera's battery and time left were too small
+      // to read in a rink (user, 2026-12-05). Check the band against PAUSED
+      // above and the big number below with tools/screenshot.py.
+      ui::text(label, 122, col, &fonts::Font4, 1);
     }
   }
 

@@ -161,6 +161,9 @@ idly opening the app never leaves an empty file behind. The path is kept in NVS 
 counters, so leaving the app and coming back appends to the same game; only **NEW SESSION** starts
 a new file. Old files are never deleted, including by reset.
 
+(Example from 2026-08; the header has since gained `tag_id,tag,boot,sent_ms` — see "Matching tags
+to footage" below.)
+
 ```
 utc,local,session_clock,session_ms,goalie,event,saves,goals,poss_us_ms,poss_them_ms
 2026-08-16T15:08:14Z,2026-08-16 10:08:14,00:17,17918,-,PAUSE,,,7567,10351
@@ -183,6 +186,50 @@ Design rules, each of which was a bug first:
   advanced between them.
 - **Clock events write empty count fields, not `0,0`.** They belong to no goalie, and zeros make
   the counts look like they reset mid-game to anything plotting them.
+
+### Matching tags to footage — the contract for video software
+
+Added 2026-12-05. The user writes their own video software and wants goals and saves told apart on
+the timeline. A HiLight carries **no payload**: the camera stores only a time. So the meaning lives
+in this CSV, and the software pairs CSV tags with the HiLights in the MP4.
+
+Current header:
+
+```
+utc,local,session_clock,session_ms,goalie,event,saves,goals,poss_us_ms,poss_them_ms,tag_id,tag,boot,sent_ms,shot
+```
+
+**The short version for the software:** every `TAG` row with `tag=confirmed` is one HiLight in the
+footage, and the row itself says what it marks (`goalie`, `shot` = SAVE/GOAL, `sent_ms`). Then drop
+any marker whose `tag_id` appears on a `SAVE_REMOVED`/`GOAL_REMOVED` row: those shots were undone,
+but their HiLights stay in the video.
+
+- **`shot`.** SAVE or GOAL on every row about a shot: the shot row, its `TAG` row and a removal.
+  Empty on clock rows.
+- **Removals name their shot.** A `*_REMOVED` row carries the undone shot's `tag_id` and `sent_ms`.
+  The link comes from a RAM list of the last 16 shots, so an undo after a StopWatch power-off,
+  of a shot from before it, writes an empty `tag_id`. In that case fall back to the latest
+  un-removed shot of that `shot` type for that `goalie`, which is the rule the counter itself uses.
+
+- **`tag_id`, `tag`.** A `SAVE`/`GOAL` row says how its tag left the device (`sent`, `no-link`,
+  `send-failed`). A later `TAG` row with the same `tag_id` gives the camera's answer: `confirmed`
+  (one HiLight in the video), `covered` (refused within 1 s of a confirmed tag, so it shares that
+  earlier marker), `rejected-N`, or `timeout` (no marker).
+- **`boot`, `sent_ms`.** `sent_ms` is device `millis()` when the HiLight was queued. The shot row and
+  its `TAG` row carry the same value. An untagged shot (`no-link`) carries the time it was logged,
+  so it can still be placed between tagged neighbours. Clock rows leave it empty. `millis()`
+  restarts at every power-on and one session spans several power-ons, so **gaps are only valid
+  between rows with the same `boot`**. `session_ms` is not usable for this, because it stops while
+  the game clock is paused.
+- **Pairing.** Take the `confirmed` tags in order and the HiLights in order. Order alone breaks when
+  the counts differ, for example after a HiLight from the camera's own button. So align on the gaps:
+  consecutive `sent_ms` differences against consecutive HiLight differences. BLE adds a roughly
+  constant tens of ms, so gaps should agree within ~100 ms.
+- **In the MP4 (UNVERIFIED for the HERO11).** A box at `moov/udta/HMMT` holds a big-endian uint32
+  count, then that many big-endian uint32 millisecond offsets from the start of **that file** (at most
+  100). Sources: a 2016 VLC patch and the `gopro-hilight-extract` npm package. Check it against a real
+  HERO11 file before relying on it. A long recording is split into several files (chapters), so add
+  the earlier chapters' durations to get a recording-wide time.
 
 Download is over Wi-Fi — the `SESSION LOGS` app (`app_logs.cpp`) joins the network in `config.h`,
 serves a file index on port 80, and shows its IP on screen.
@@ -374,7 +421,10 @@ power button mid-game, nothing was tagged until someone opened the GoPro app and
   mid-game: connecting wakes a powered-off camera, so every StopWatch power-up switched the camera
   on. Now `setup()` only writes a boot line to `/ble.log`. A press of either button in the GoPro
   app connects. After a link has succeeded, a drop still reconnects automatically every 20 s
-  until disconnect or power-off.
+  until disconnect or power-off, **except when the camera ended the link itself** (`0x213`: its
+  power button, or sleep). Then the device waits for a button press, because reconnecting would
+  turn the camera back on (seen in `/ble.log` on 2026-12-05). The alert buzz still fires either way,
+  because a camera that shuts itself down (battery, heat) also ends the link with `0x213`.
 - **The GoPro app no longer calls `end()` on exit while auto-reconnect is armed.** Leaving the
   screen used to stop reconnect attempts silently, including after a mid-game drop.
 - **Not-connected screen.** It says "reconnecting automatically / turn the camera on" instead of

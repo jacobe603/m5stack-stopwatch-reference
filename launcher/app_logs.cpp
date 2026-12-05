@@ -109,7 +109,8 @@ void handleIndex() {
   html += F(
       "<h1>Session logs</h1>"
       "<p>One CSV per session. Columns: <code>utc, local, session_clock, session_ms, "
-      "goalie, event, saves, goals, poss_us_ms, poss_them_ms</code></p>"
+      "goalie, event, saves, goals, poss_us_ms, poss_them_ms, tag_id, tag, boot, "
+      "sent_ms</code></p>"
       "<table><tr><th>File<th>Size<th></tr>");
 
   File dir = FFat.open("/");
@@ -323,9 +324,9 @@ void draw() {
   if (g_stage == CONNECTING) {
     ui::text("working...", 356, ui::COL_WARN, &fonts::Font2, 1);
   } else if (g_stage == SERVING) {
-    ui::text("RIGHT  STOP SERVING", 356, 0x39C7, &fonts::Font2, 1);
+    ui::buttonHints(nullptr, "RIGHT STOP SERVING", 356);
   } else {
-    ui::text("LEFT SERVE   RIGHT RADIO OFF", 356, 0x39C7, &fonts::Font2, 1);
+    ui::buttonHints("LEFT SERVE", "RIGHT RADIO OFF", 356);
   }
 
   ui::batteryArc();
