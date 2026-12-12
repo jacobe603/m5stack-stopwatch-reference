@@ -457,13 +457,55 @@ bool g_peerSaved = false;   // NVS holds what g_peerAddr / g_peer hold now
 // the camera in pairing mode is all it takes.
 volatile bool g_needsPairing = false;
 
+// The saved camera's serial (NVS "serial", written by logCameraIdentity). It is
+// the one identifier that survived the camera's address change on 2026-12-05:
+// after a recovery on the camera the HERO11 turned up in pairing mode at a new
+// address with no name in its advert - same serial. A camera at any
+// address is accepted as ours only if its serial matches (see "Adopting").
+char g_savedSerial[24] = "";
+
+// Adopting: the saved camera was not heard, so a button press tries the
+// strongest other GoPro and keeps it ONLY if its serial matches. Set by the
+// scan, consumed by secureAndDiscover(). A camera whose serial did not match
+// is remembered for this power-on and not tried again.
+bool          g_verifyPending = false;
+NimBLEAddress g_rejected[4];
+int           g_rejectedCount = 0;
+
+// Attempts in a row that heard no GoPro at all with a camera saved: not a
+// refusal, silence. Two in a row and the screen stops saying "is it on?" and
+// gives the fix that worked: after a battery pull the HERO11's radio stayed
+// off behind a menu saying Wireless Connections On (2026-12-12); toggling it
+// Off/On brought it back, pairing intact. Cleared by a good link.
+int g_silentStreak = 0;
+int g_lastScanGopros = -1;   // GoPros heard by the last scan, -1 = no scan
+constexpr int SILENT_HINT = 2;
+
+bool isRejected(const NimBLEAddress& a) {
+  for (int i = 0; i < g_rejectedCount; i++) if (g_rejected[i] == a) return true;
+  return false;
+}
+
+// HERO11 names itself "GoPro " + the last 4 digits of its serial ("GoPro 6763"
+// / C3471325486763, /ble.log 2026-12-05). The advert does not always carry the
+// name (pairing mode on 2026-12-05 had none), so the name is built from the
+// serial instead of trusting whatever the scan caught.
+bool nameFromSerial(char* out, size_t n) {
+  const size_t len = strlen(g_hwSerial);
+  if (len < 4) return false;
+  snprintf(out, n, "GoPro %s", g_hwSerial + len - 4);
+  return true;
+}
+
 void loadPeer() {
   Preferences p;
   p.begin("gopro", false);
   const String a = p.getString("addr", "");
   const uint8_t t = p.getUChar("type", 0);
   const String n = p.getString("name", "");
+  const String s = p.getString("serial", "");
   p.end();
+  snprintf(g_savedSerial, sizeof(g_savedSerial), "%s", s.c_str());
   if (a.length() != 17) return;   // "aa:bb:cc:dd:ee:ff"
   g_peerAddr = NimBLEAddress(std::string(a.c_str()), t);
   g_havePeerAddr = true;
@@ -614,6 +656,8 @@ void clearPeer() {
   g_havePeerAddr = false;
   g_peerSaved = false;
   g_peer[0] = '\0';
+  g_savedSerial[0] = '\0';
+  g_rejectedCount = 0;
 }
 
 void setError(const char* msg) {
@@ -1010,6 +1054,7 @@ void logCameraIdentity(int tries) {
   if (fw != g_hwFw)     p.putString("fw", g_hwFw);
   if (sn != g_hwSerial) p.putString("serial", g_hwSerial);
   p.end();
+  snprintf(g_savedSerial, sizeof(g_savedSerial), "%s", g_hwSerial);
 }
 
 // Ask the camera for its clock and queue it for the device clock (applied by
@@ -1173,15 +1218,13 @@ bool secureAndDiscover() {
        peer.toString().c_str(), peer.getType(), g_peer,
        g_chrCmd != nullptr, g_chrSet != nullptr, g_chrQuery != nullptr, (int)subCmd, (int)subQry);
 
-  g_needsPairing  = false;
-  g_refusedStreak = 0;
-  g_restoreArmed  = false;
-  g_restoreUsed   = false;
-  const bool changed = !g_havePeerAddr || !(peer == g_peerAddr);
-  g_havePeerAddr = true;
-  g_peerAddr = peer;
-  if (changed || !g_peerSaved) savePeer();
-  backupBond(peer);
+  // A camera at an address other than the saved one is not ours until its
+  // serial says so (see "Adopting"). Nothing below may be saved before that -
+  // not the address, not the key backup, not the serial.
+  const bool adopting = g_verifyPending;
+  g_verifyPending = false;
+  const bool autoBefore = g_autoReconnect;
+
   g_lastKeepAlive = millis();
   g_autoReconnect = true;
   g_rec = REC_UNKNOWN;   // until the camera answers, we do not know
@@ -1197,12 +1240,56 @@ bool secureAndDiscover() {
   // never answers does not stop the link - tags may still work - but it is
   // logged, because that is the kind of camera that ignores what comes next.
   g_hwOk = false;
+  g_hwSerial[0] = '\0';   // a stale serial from the last link must not pass the check
   int tries = 0;
   while (!g_hwOk && tries < HW_READY_TRIES && g_state == READY) {
     tries++;
     write(g_chrCmd, TLV_GET_HW_INFO, sizeof(TLV_GET_HW_INFO));
     for (uint32_t w = 0; w < HW_READY_WAIT_MS && !g_hwOk; w += 25) vTaskDelay(pdMS_TO_TICKS(25));
   }
+
+  if (adopting) {
+    if (!g_hwOk || strcmp(g_hwSerial, g_savedSerial) != 0) {
+      linkLog("NOT OUR CAMERA: %s serial \"%s\" (saved camera is %s) - dropped, our bond for it deleted",
+              peer.toString().c_str(), g_hwOk ? g_hwSerial : "no answer", g_savedSerial);
+      g_state = SECURING;   // so the disconnect is not reported as a lost link
+      g_autoReconnect = autoBefore;
+      g_client->disconnect();
+      for (int w = 0; w < 40 && g_client->isConnected(); w++) vTaskDelay(pdMS_TO_TICKS(25));
+      if (NimBLEDevice::isBonded(peer)) NimBLEDevice::deleteBond(peer);
+      if (g_rejectedCount < (int)(sizeof(g_rejected) / sizeof(g_rejected[0]))) {
+        g_rejected[g_rejectedCount++] = peer;
+      }
+      setError("another camera - not ours");
+      return false;
+    }
+    linkLog("ADDRESS CHANGED: camera serial %s moved %s -> %s - adopted",
+            g_hwSerial, g_peerAddr.toString().c_str(), peer.toString().c_str());
+    // The old address's bond can never be used again; free its slot (the
+    // store holds only 3).
+    if (g_havePeerAddr && !(g_peerAddr == peer) && NimBLEDevice::isBonded(g_peerAddr)) {
+      NimBLEDevice::deleteBond(g_peerAddr);
+      linkLog("deleted the bond for the old address %s", g_peerAddr.toString().c_str());
+    }
+  }
+
+  g_needsPairing  = false;
+  g_refusedStreak = 0;
+  g_silentStreak  = 0;
+  g_restoreArmed  = false;
+  g_restoreUsed   = false;
+  bool changed = !g_havePeerAddr || !(peer == g_peerAddr);
+  char derived[32];
+  if (g_hwOk && nameFromSerial(derived, sizeof(derived)) && strcmp(derived, g_peer) != 0) {
+    linkLog("camera name \"%s\" -> \"%s\" (from serial)", g_peer, derived);
+    snprintf(g_peer, sizeof(g_peer), "%s", derived);
+    changed = true;
+  }
+  g_havePeerAddr = true;
+  g_peerAddr = peer;
+  if (changed || !g_peerSaved) savePeer();
+  backupBond(peer);
+
   if (g_hwOk) logCameraIdentity(tries);
   else        linkLog("camera did not answer Get Hardware Info in %d polls - continuing", tries);
 
@@ -1242,14 +1329,72 @@ bool scanAndConnect(bool& seen) {
   const NimBLEAdvertisedDevice* target = nullptr;
   bool byName = false;
   int gopros = 0;
+  // Best other GoPro for adopting (see "Adopting"): an identity hint that
+  // matches the saved serial beats pairing mode, which beats signal strength.
+  const NimBLEAdvertisedDevice* adopt = nullptr;
+  int adoptScore = -1;
   for (int i = 0; i < results.getCount(); i++) {
     const NimBLEAdvertisedDevice* d = results.getDevice(i);
     // GoPro advertises the FEA6 control service. Fall back to the name, since
     // some models only put the service UUID in the scan response.
     const bool svc  = d->isAdvertisingService(SVC_CONTROL_QUERY);
     const bool name = d->getName().rfind("GoPro", 0) == 0;
-    if (!svc && !name) continue;
+    if (!svc && !name) {
+      // Diagnostic (2026-12-12): after a battery pull the HERO11 was ON, even
+      // in pairing mode, and the scan counted 0 GoPros. Log every strong
+      // non-GoPro device so a camera advertising in a form this filter
+      // misses shows up. A camera next to the device reads about -40..-60.
+      if (d->getRSSI() >= -60) {
+        const std::string m = d->getManufacturerData();
+        char hex[3 * 12 + 1] = "";
+        for (size_t k = 0; k < m.size() && k < 12; k++) snprintf(hex + 3 * k, 4, "%02X ", (uint8_t)m[k]);
+        char uu[64] = "";
+        int uk = 0;
+        for (int s = 0; s < (int)d->getServiceUUIDCount() && uk < (int)sizeof(uu) - 12; s++) {
+          uk += snprintf(uu + uk, sizeof(uu) - uk, "%s ", d->getServiceUUID(s).toString().c_str());
+        }
+        linkLog("  near %s(t%u) \"%s\" rssi=%d conn=%d mfr[%u] %s uuids: %s",
+                d->getAddress().toString().c_str(), d->getAddress().getType(), d->getName().c_str(),
+                d->getRSSI(), (int)d->isConnectable(), (unsigned)m.size(), hex, uu);
+      }
+      continue;
+    }
     gopros++;
+
+    // What the camera says about itself, from GoPro's own parser
+    // (OpenGoPro demos/kotlin/.../GpBleAdvertisement.kt, read 2026-12-12).
+    // Manufacturer data, after the 2-byte company ID NimBLE leaves on:
+    //   [0] schema  [1] status: bit0 awake, bit1 Wi-Fi AP, bit2 PAIRING MODE
+    //   [2] camera id (58 = HERO11, serial prefix "C347")  [3] capabilities
+    //   [5..10] "ID hash": in GoPro's code the serial's middle 6 characters
+    //   WHEN they decode as text (their own test vector is binary - so a hint,
+    //   never proof)  [11] media offload
+    // FEA6 service data (scan response): [0..3] AP MAC part, [4..7] the
+    // serial's LAST 4 characters as ASCII.
+    // The full serial read after connecting is still the only proof.
+    const std::string mfr = d->getManufacturerData();
+    const std::string sd  = d->getServiceData(SVC_CONTROL_QUERY);
+    const uint8_t* mp = (const uint8_t*)mfr.data() + 2;
+    const bool haveMfr = mfr.size() >= 2 + 12;
+    const bool pairing = haveMfr && (mp[1] & 0x04);
+    char last4[5] = "";
+    if (sd.size() >= 8) {
+      for (int k = 0; k < 4; k++) last4[k] = (sd[4 + k] >= 32 && sd[4 + k] < 127) ? sd[4 + k] : '?';
+      last4[4] = '\0';
+    }
+    char hashTxt[7] = "";
+    bool hashIsText = haveMfr;
+    for (int k = 0; haveMfr && k < 6; k++) {
+      const uint8_t c = mp[5 + k];
+      if (c < 32 || c >= 127) hashIsText = false;
+      hashTxt[k] = (char)c;
+    }
+    hashTxt[hashIsText ? 6 : 0] = '\0';
+    // Identity hint against the saved serial: +1 matches, -1 contradicts, 0 unknown.
+    int hint = 0;
+    const size_t sl = strlen(g_savedSerial);
+    if (sl >= 4 && last4[0]) hint = strcmp(last4, g_savedSerial + sl - 4) == 0 ? 1 : -1;
+    if (hint >= 0 && sl >= 10 && hashTxt[0]) hint = strncmp(hashTxt, g_savedSerial + 4, 6) == 0 ? 1 : -1;
     // Once a camera is saved, ONLY that camera. Connecting happens on a button
     // press and on auto-reconnect, and at a rink full of other parents'
     // GoPros "the first one heard" would try to pair with a stranger's camera,
@@ -1259,7 +1404,7 @@ bool scanAndConnect(bool& seen) {
     // One exception: the saved camera's NAME ("GoPro 1234" - the last digits
     // of its serial) at a NEW address. The HERO11's address has been stable
     // across reboots, but a static random address is allowed to change at
-    // power-up, and nobody has checked a battery swap. If it ever does change,
+    // power-up (a battery pull kept it, 2026-12-12). If it ever does change,
     // the address-only rule would lock the device out of its own camera for
     // good; following the name, and logging it loudly, does not. Another
     // camera cannot pass this: its name carries different digits.
@@ -1272,12 +1417,44 @@ bool scanAndConnect(bool& seen) {
          d->getName().c_str(), d->getRSSI(), svc,
          take ? (nameMatch ? "  <- SAVED NAME AT A NEW ADDRESS, taken" : "  <- taken")
               : (addrMatch || nameMatch ? "" : "  (not the saved camera)"));
+    {
+      char hex[3 * 16 + 1] = "";
+      for (size_t k = 0; k < mfr.size() && k < 16; k++) snprintf(hex + 3 * k, 4, "%02X ", (uint8_t)mfr[k]);
+      linkLog("    adv: mfr[%u] %s| pairing=%d cam=%d hash=\"%s\" last4=\"%s\" sd[%u] hint=%d",
+              (unsigned)mfr.size(), hex, (int)pairing, haveMfr ? mp[2] : -1, hashTxt, last4,
+              (unsigned)sd.size(), hint);
+    }
     if (take) {
       target = d;
       byName = nameMatch;
+    } else if (g_havePeerAddr && !addrMatch && hint >= 0 && !isRejected(d->getAddress())) {
+      const int score = (hint > 0 ? 2000 : 0) + (pairing ? 1000 : 0) + (d->getRSSI() + 200);
+      if (score > adoptScore) {
+        adopt = d;
+        adoptScore = score;
+      }
     }
   }
   linkLog("scan: %d devices, %d GoPro", results.getCount(), gopros);
+  g_lastScanGopros = gopros;
+
+  // Adopting. The saved camera was not heard at its address, but another
+  // GoPro was. On 2026-12-05 the HERO11 came back at a new address with no
+  // name (after a recovery on the camera), and only Forget + a fresh pair
+  // recovered it. So try
+  // the best other GoPro and keep it only if its full serial matches the
+  // saved one (checked in secureAndDiscover before anything is saved).
+  // Only on a button press - unless its advert already names our serial - so
+  // auto-reconnect mid-game never pairs with a stranger's camera in pairing
+  // mode. A camera whose advert contradicts our serial is never tried.
+  if (!target && adopt && g_savedSerial[0] && (g_attemptByUser || adoptScore >= 2000)) {
+    target = adopt;
+    g_verifyPending = true;
+    linkLog("saved camera not heard; trying %s - kept only if its serial is %s",
+            adopt->getAddress().toString().c_str(), g_savedSerial);
+  }
+  // The name fallback is verified the same way, now that the serial is known.
+  if (target && byName && g_savedSerial[0]) g_verifyPending = true;
 
   if (!target) {
     setError(g_havePeerAddr ? "camera not found - is it on?"
@@ -1337,6 +1514,8 @@ void connectTask(void*) {
 
   bool seen = false;
   bool linked = false;
+  g_verifyPending = false;
+  g_lastScanGopros = -1;
   if (!g_havePeerAddr) {
     linkLog("attempt %lu (%s): no saved camera - scanning for one in pairing mode",
          (unsigned long)g_attempt, g_attemptByUser ? "button" : "auto");
@@ -1353,6 +1532,15 @@ void connectTask(void*) {
     if (g_refusedStreak >= REFUSED_HINT && !g_needsPairing) {
       g_needsPairing = true;
       setError("camera refusing us - pairing mode");
+    }
+    // Heard nothing at all, with a camera saved: silence, not refusal. The
+    // refused streak never moves for this (2026-12-05: four empty scans, the
+    // screen kept saying "is it on?"), so count it separately.
+    if (g_havePeerAddr && !seen && g_lastScanGopros == 0) {
+      g_silentStreak++;
+      if (g_silentStreak >= SILENT_HINT) setError("camera not heard - see screen");
+    } else {
+      g_silentStreak = 0;
     }
     linkLog("attempt %lu FAILED in %lus: %s (camera seen=%d, refused streak %d)",
          (unsigned long)g_attempt, (unsigned long)((millis() - t0) / 1000), g_error,
@@ -1489,6 +1677,7 @@ void serialInfo() {
 
 bool hasSavedCamera() { return g_havePeerAddr; }
 bool needsPairing()   { return g_needsPairing; }
+bool cameraSilent()   { return g_silentStreak >= SILENT_HINT && g_state != READY; }
 uint32_t bootNumber()  { return g_boot; }
 
 void end() {
@@ -1545,6 +1734,7 @@ void forgetBonds() {
   g_restoreUsed = false;
   g_needsPairing = false;
   g_refusedStreak = 0;
+  g_silentStreak = 0;
   logBonds("after forget");
   setError("bonds cleared");
 }

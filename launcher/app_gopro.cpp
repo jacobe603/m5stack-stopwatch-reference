@@ -200,6 +200,18 @@ void draw() {
     ui::text("Connections >", 262, 0x39C7, &fonts::Font2, 1);
     ui::text("Connect Device", 284, 0x39C7, &fonts::Font2, 1);
     showCounts = false;   // no room, and the pairing steps matter more
+  } else if (gopro::cameraSilent() && st != gopro::SCANNING && st != gopro::CONNECTING &&
+             st != gopro::SECURING) {
+    // Two attempts heard no GoPro at all. Reproduced 2026-12-12: after a
+    // battery pull the HERO11's Bluetooth stays OFF while its menu still says
+    // Wireless Connections On - silent even in pairing mode, to the PC as
+    // well. Toggling it off and on (and restarting the camera) brought it back
+    // at the same address with the pairing intact. Not Forget, not a re-pair.
+    ui::text("camera not heard at all", 210, ui::COL_WARN, &fonts::Font2, 1);
+    ui::text("on camera: Connections >", 234, 0x39C7, &fonts::Font2, 1);
+    ui::text("Wireless Connections OFF,", 262, 0x39C7, &fonts::Font2, 1);
+    ui::text("then ON, then press", 284, 0x39C7, &fonts::Font2, 1);
+    showCounts = false;
   } else if (gopro::hasSavedCamera() && !gopro::autoReconnectEnabled() &&
              st != gopro::SCANNING && st != gopro::CONNECTING && st != gopro::SECURING) {
     // Known camera, not connected this power-on. Nothing happens until a

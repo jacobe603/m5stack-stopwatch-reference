@@ -252,6 +252,73 @@ deleted. That leaves the camera's Reset Connections as what moved the address, w
 generating a new identity. The cause of the mid-game failure itself is still unknown; the log is
 there to catch the next one.
 
+### After a battery pull the HERO11's Bluetooth can stay off (reproduced 2026-12-12)
+
+**2026-12-05 afternoon (`/ble.log` boots 14-15):** after a 31-minute game the user stopped the
+video, switched the camera off, pulled and replaced its battery, then switched on camera and device.
+Four button-press attempts over 1.5 min each failed the direct connect (err 13, timeout) and heard
+**zero GoPros** among 214-239 devices. After Forget plus whatever was done on the camera (not
+recorded), it turned up in pairing mode at a **new address** `ef:52:11:51:84:88` with **no name**
+in its advert, same serial `C3471325486763`.
+
+**2026-12-12, on the bench, the same thing reproduced:** battery out and back in, camera on, and
+the device heard no GoPro: not at the saved address, not at a new one, not in pairing mode (Connect
+Device > GoPro Quik App), not with the phone switched off. A diagnostic logged every device stronger
+than -60 dBm: only a Windows PC and two Tile trackers. **The PC's own Bluetooth (bleak, 15 s scan)
+heard no GoPro either**, so the device was not at fault. The camera menu showed Wireless Connections
+**On**. Turning it **Off, then On, and restarting the camera** fixed it: the next press connected
+direct to the **same address with the existing bond** (`bonded before=1`, 251 ms).
+
+So a battery pull does not change the address or drop the bond; it can leave the camera's radio off
+behind a menu that says On. The Dec 5 address change most likely came from the recovery done on the
+camera that day. **Field fix: Connections > Wireless Connections Off, then On** (and restart the
+camera). Not Forget, not Reset Connections. The device shows this after 2 attempts that hear no
+GoPro at all. The battery pull also seems to reset the camera clock: it read 00:11 at 11:05 local
+on 2026-12-12, and the device copies the camera's time (fix the camera clock via Quik).
+
+The serial-based adoption below stays: an address change is still possible (Reset Connections
+causes one), and the name fallback cannot catch it when the advert carries no name.
+
+### Adopting a camera at a new address (2026-12-12)
+
+On a button press, if the saved camera is not heard but another GoPro is, `gopro.cpp` connects to
+the best candidate and reads Get Hardware Info. It keeps the camera **only if the full serial
+matches** the saved one (NVS `gopro/serial`). Only then does it save the address, back up the key,
+drop the old address's bond and log `ADDRESS CHANGED: camera serial ... - adopted`. On a mismatch
+it logs `NOT OUR CAMERA`, deletes its bond for that camera, and skips that address for the rest of
+the power-on. Candidates rank by advert identity hint, then pairing-mode bit, then RSSI. A
+candidate whose advert contradicts the saved serial is never tried. Auto-reconnect adopts only when
+the advert already matches our serial digits, so it never pairs with another parent's camera
+mid-game. The saved name is now built from the serial ("GoPro " + last 4), never from the advert.
+
+After 2 attempts that hear no GoPro at all, the screen says so and gives the Wireless Connections
+Off/On fix (above). If the camera does come back at a new address, pairing mode is enough: Forget
+is no longer needed first.
+
+Each failed scan also logs every non-GoPro device stronger than -60 dBm as a `near` line, so a
+camera advertising in a form the filter misses would show up.
+
+### What the advertisement carries
+
+From GoPro's own parser, `demos/kotlin/kmp_sdk/.../bleCommunicator/GpBleAdvertisement.kt` in
+github.com/gopro/OpenGoPro (read 2026-12-12; the docs site renders client-side and its BLE pages
+404 to a fetcher). Manufacturer data, after the 2-byte company ID:
+
+| Byte | Meaning |
+|---|---|
+| 0 | schema version |
+| 1 | status: bit0 processor awake, bit1 Wi-Fi AP on, **bit2 pairing mode**, bit3 central role, bit4 new media |
+| 2 | camera ID: 58 = HERO11 (serial prefix `C347`), 55 C344, 57 C346, 60 C349, 62 C350, 64 C352, 65 C353 |
+| 3 | capabilities |
+| 5-10 | "ID hash". GoPro decodes it as the serial's middle 6 characters *when it is text*; their own test vector is binary, so treat a match as a hint |
+| 11 | media offload status |
+
+FEA6 service data, in the scan response: bytes 0-3 part of the AP MAC, **bytes 4-7 the serial's last
+4 characters** in ASCII. A serial is `C347` + 6 + 4: `C3471325486763` = `C347` `132548` `6763`.
+Every GoPro candidate's manufacturer bytes and decoded fields are logged as an `adv:` line in
+`/ble.log`. **Not yet seen on device:** whether this HERO11's ID hash is text, and whether it
+survives an address change.
+
 **NimBLE deletes our key on its own.** When the camera answers encryption with 0x206 (key missing),
 `NimBLEClient.cpp` (ENC_CHANGE) deletes our bond and retries as a fresh pairing, and `gopro.cpp`
 does the same on 0x23D. If the camera only answered that way for a moment, it still holds its key

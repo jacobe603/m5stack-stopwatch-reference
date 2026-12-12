@@ -48,8 +48,10 @@ void forgetBonds();    // clears stored pairings AND the saved camera; needed to
 // switched the camera on. Connecting is now always a button press in the
 // GoPro app. Once a link has succeeded, a drop mid-game still reconnects by
 // itself until disconnect() or a power-off.
-// Once a camera is saved, connect attempts accept only that camera (or one
-// advertising its saved name - see the scan in gopro.cpp).
+// Once a camera is saved, connect attempts accept only that camera. A GoPro at
+// another address is tried only on a button press (or when its advert carries
+// our serial's digits) and kept only if its full serial matches the saved one
+// - see "Adopting" in gopro.cpp.
 void bootLog();
 bool hasSavedCamera();
 
@@ -60,6 +62,13 @@ bool hasSavedCamera();
 // fresh. NOT "Reset Connections" - that also unpairs the phone. Cleared on
 // success.
 bool needsPairing();
+
+// True after 2 attempts in a row that heard NO GoPro at all, with a camera
+// saved. Reproduced 2026-12-12: after a battery pull the HERO11's Bluetooth
+// stays off while its menu says Wireless Connections On; toggling it Off/On
+// and restarting the camera fixes it, pairing intact. Different advice from
+// needsPairing(). Cleared on success.
+bool cameraSilent();
 
 // --- Link log ---------------------------------------------------------------
 // Everything the link does, appended to /ble.log on FFat so a failure at the

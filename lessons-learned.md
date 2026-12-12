@@ -724,3 +724,27 @@ address change alone was enough to lock the device out of its own camera.
 **Rule:** anything that can fail away from the desk writes its diagnostics to flash, not only to
 serial (`/ble.log`, `pulllogs.py --ble`). And a "stable" identifier from one test is a hypothesis.
 Keep a second key to match on (the camera's name), and log loudly when the first one moves.
+
+### The second key was the wrong one too
+
+The log paid off on the same day: after a battery swap the camera went silent, and came back at a
+new address with **no name** in its advert after a recovery on the camera (`ble.md`). The name
+fallback added that morning could not fire. The device had also saved the bare address as the
+camera's "name", which disabled the fallback for good. The "refusing, use pairing mode" prompt
+never showed either: it counted only attempts where the camera was heard, and this was silence. The
+only identifier that held was the **serial**, which the device already stored.
+
+**Rule:** match on what the device itself proves after connecting (the serial), not on what an
+advert may or may not carry. A fallback that accepts an unverified candidate must verify before it
+saves anything. And give silence its own advice: "is it on?" is wrong when it is on.
+
+### The first explanation for the silence was wrong too, and a second receiver settled it
+
+The first reading of the Dec 5 log was "the battery swap changed the camera's address". On
+2026-12-12 the failure reproduced on the bench. Pairing mode didn't help, the phone switched off
+didn't help, and only a scan from the **PC's** Bluetooth, which also heard no GoPro, proved the
+camera itself was silent. The fix was the camera's Wireless Connections toggle, Off then On, while
+the menu claimed it was already On. Address and bond were unchanged.
+
+**Rule:** when one radio hears nothing, ask a second, independent radio before changing code on
+either side. And reproduce the field failure on the bench before writing up its cause.
