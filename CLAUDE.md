@@ -433,6 +433,12 @@ periwinkle (`ui::COL_BTN_B`), defined once in `ui.h`. Draw any "which button doe
 `ui.h` reaches every app. Keep the words LEFT / RIGHT in the label, so a hint never depends on
 colour alone.
 
+**Exception, the GoPro app (2026-12-16): `ui::rimHints(left, right)`** curves each label along the
+rim beside its key, at `RIM_LEFT_DEG` / `RIM_RIGHT_DEG` (-38 / +38 degrees from 12 o'clock; the
+keys are symmetric about the vertical axis). Position says which button, so those labels drop
+LEFT / RIGHT. Font2, glyphs rotated with `pushRotateZoomWithAA` (plain rotation breaks thin
+strokes). The other apps still use `buttonHints()`; moving them over is open.
+
 Both-buttons-to-exit matches the factory firmware, so it is already familiar. It has one
 consequence apps must respect: forming the chord also crosses each button's individual hold
 threshold, so **every hold action must be gated on `!navChordActive()`** or reaching for the

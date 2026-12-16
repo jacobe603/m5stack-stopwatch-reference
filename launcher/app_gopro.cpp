@@ -132,6 +132,14 @@ void drawCounts(int y) {
   M5.Display.drawString(ga, ui::CX + 64, y);
 }
 
+// Instruction text: Font4 in light grey. Font2 in 0x39C7 was too small and
+// too dark to read at arm's length (user, 2026-12-16). Lines 32 px apart from
+// y = 200, so a four-line block ends at 296, clear of the toast at 342.
+constexpr uint16_t COL_HELP = 0xC618;   // light grey
+void help(int line, const char* s, uint16_t colour = COL_HELP) {
+  ui::text(s, 200 + 32 * line, colour, &fonts::Font4, 1);
+}
+
 void draw() {
   M5.Display.startWrite();
   ui::clear();
@@ -195,10 +203,10 @@ void draw() {
   } else if (gopro::needsPairing()) {
     // The camera refused our key; retrying as-is will never work. Pairing
     // mode, NOT Reset Connections (that also unpairs the phone).
-    ui::text("camera is refusing this device", 210, ui::COL_WARN, &fonts::Font2, 1);
-    ui::text("put camera in pairing mode", 234, 0x39C7, &fonts::Font2, 1);
-    ui::text("Connections >", 262, 0x39C7, &fonts::Font2, 1);
-    ui::text("Connect Device", 284, 0x39C7, &fonts::Font2, 1);
+    help(0, "camera is refusing this device", ui::COL_WARN);
+    help(1, "put camera in pairing mode");
+    help(2, "Connections >");
+    help(3, "Connect Device");
     showCounts = false;   // no room, and the pairing steps matter more
   } else if (gopro::cameraSilent() && st != gopro::SCANNING && st != gopro::CONNECTING &&
              st != gopro::SECURING) {
@@ -207,27 +215,33 @@ void draw() {
     // Wireless Connections On - silent even in pairing mode, to the PC as
     // well. Toggling it off and on (and restarting the camera) brought it back
     // at the same address with the pairing intact. Not Forget, not a re-pair.
-    ui::text("camera not heard at all", 210, ui::COL_WARN, &fonts::Font2, 1);
-    ui::text("on camera: Connections >", 234, 0x39C7, &fonts::Font2, 1);
-    ui::text("Wireless Connections OFF,", 262, 0x39C7, &fonts::Font2, 1);
-    ui::text("then ON, then press", 284, 0x39C7, &fonts::Font2, 1);
+    help(0, "camera not heard at all", ui::COL_WARN);
+    help(1, "on camera: Connections >");
+    help(2, "Wireless Connections OFF,");
+    help(3, "then ON, then press");
     showCounts = false;
   } else if (gopro::hasSavedCamera() && !gopro::autoReconnectEnabled() &&
              st != gopro::SCANNING && st != gopro::CONNECTING && st != gopro::SECURING) {
     // Known camera, not connected this power-on. Nothing happens until a
     // button is pressed: connecting wakes the camera.
-    ui::text("turn the camera on, then", 210, 0x39C7, &fonts::Font2, 1);
-    ui::text("press a button to connect", 234, 0x39C7, &fonts::Font2, 1);
+    help(0, "turn the camera on, then");
+    help(1, "press a button to connect");
     showCounts = shots::saves() + shots::goals() > 0;   // the game so far
   } else if (gopro::autoReconnectEnabled()) {
     // Mid-game drop. Presses still count - say so, or nobody will trust it.
-    ui::text("reconnecting automatically", 210, ui::COL_WARN, &fonts::Font2, 1);
-    ui::text("shots still count (no HiLight)", 234, 0x39C7, &fonts::Font2, 1);
+    help(0, "reconnecting automatically", ui::COL_WARN);
+    help(1, "shots still count (no HiLight)");
+  } else if (gopro::hasSavedCamera()) {
+    // Connecting to the camera we already paired with: no pairing steps
+    // needed, it only has to be on and in range.
+    help(0, "connecting to the camera");
+    help(1, "keep it on and nearby");
+    showCounts = shots::saves() + shots::goals() > 0;   // the game so far
   } else {
-    ui::text("put camera in", 210, 0x39C7, &fonts::Font2, 1);
-    ui::text("pairing mode first", 234, 0x39C7, &fonts::Font2, 1);
-    ui::text("Connections >", 262, 0x39C7, &fonts::Font2, 1);
-    ui::text("Connect Device", 284, 0x39C7, &fonts::Font2, 1);
+    help(0, "put camera in");
+    help(1, "pairing mode first");
+    help(2, "Connections >");
+    help(3, "Connect Device");
     showCounts = false;
   }
 
@@ -237,7 +251,7 @@ void draw() {
   if (st == gopro::READY && gopro::hilightAck() == gopro::ACK_PENDING) {
     ui::text("waiting for camera", 314, ui::COL_DIM, &fonts::Font2, 1);
   } else if (!recording() && showCounts) {
-    ui::text("hold screen 2 s = new game", 314, 0x39C7, &fonts::Font2, 1);
+    ui::text("hold screen 2 s = new game", 314, ui::COL_DIM, &fonts::Font2, 1);
   }
 
   if (g_toastUntil && millis() < g_toastUntil) {
@@ -249,11 +263,11 @@ void draw() {
   }
 
   if (recording() || (inGame() && st != gopro::READY)) {
-    ui::buttonHints("LEFT SAVE / HOLD UNDO", "RIGHT GOAL / HOLD UNDO", 372);
+    ui::rimHints("SAVE / HOLD UNDO", "GOAL / HOLD UNDO");
   } else if (st == gopro::READY) {
-    ui::buttonHints("LEFT START", "RIGHT START", 372);
+    ui::rimHints("START", "START");
   } else {
-    ui::buttonHints("LEFT CONNECT", "RIGHT CONNECT / HOLD FORGET", 372);
+    ui::rimHints("CONNECT", "CONNECT / HOLD FORGET");
   }
 
   ui::batteryArc();

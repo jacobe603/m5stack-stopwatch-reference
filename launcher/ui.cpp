@@ -108,6 +108,52 @@ void buttonHints(const char* left, const char* right, int y, const lgfx::IFont* 
   M5.Display.drawString(right, x0 + wl + GAP, y);
 }
 
+namespace {
+// Draws s centred on angle `centreDeg` (clockwise from 12 o'clock) along the
+// circle of radius RIM_TEXT_R, reading clockwise, each glyph rotated to the
+// tangent. Glyphs are rendered into a small sprite and rotated onto the
+// framebuffer with black as the transparent key, so neighbours never erase
+// each other.
+void arcText(const char* s, float centreDeg, uint16_t color, const lgfx::IFont* font) {
+  static M5Canvas glyph(&M5.Display);
+  constexpr int G = 40;   // sprite side; Font4 glyphs are 26 px tall
+  if (!glyph.getBuffer()) {
+    glyph.setColorDepth(16);
+    if (!glyph.createSprite(G, G)) return;
+  }
+  glyph.setFont(font);
+  glyph.setTextSize(1);
+  glyph.setTextDatum(middle_center);
+  glyph.setTextColor(color);
+
+  M5.Display.setFont(font);
+  M5.Display.setTextSize(1);
+  const float r = (float)RIM_TEXT_R;
+  const float total = (float)M5.Display.textWidth(s);
+  float along = -total / 2.0f;   // arc length from the centre angle, px
+
+  char one[2] = {0, 0};
+  for (const char* p = s; *p; ++p) {
+    one[0] = *p;
+    const float w = (float)M5.Display.textWidth(one);
+    const float deg = centreDeg + (along + w / 2.0f) / r * 57.29578f;
+    along += w;
+    if (*p == ' ') continue;
+    const float rad = deg / 57.29578f;
+    const float x = CX + r * sinf(rad);
+    const float y = CY - r * cosf(rad);
+    glyph.fillSprite(TFT_BLACK);
+    glyph.drawString(one, G / 2, G / 2);
+    glyph.pushRotateZoomWithAA(&M5.Display, x, y, deg, 1.0f, 1.0f, (uint16_t)TFT_BLACK);
+  }
+}
+}  // namespace
+
+void rimHints(const char* left, const char* right, const lgfx::IFont* font) {
+  if (left && left[0])   arcText(left,  RIM_LEFT_DEG,  COL_BTN_A, font);
+  if (right && right[0]) arcText(right, RIM_RIGHT_DEG, COL_BTN_B, font);
+}
+
 void bigNumber(const char* s, int y, uint16_t color, uint8_t size) {
   // Font7 is the 48px seven-segment face: digits, colon, period, minus only.
   text(s, y, color, &fonts::Font7, size);

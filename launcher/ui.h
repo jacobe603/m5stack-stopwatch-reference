@@ -43,7 +43,8 @@ constexpr uint16_t COL_WARN   = 0xFD20;  // amber
 // that button's colour, so it matches the key under your finger - use
 // buttonHints() below rather than ui::text() with a colour of your own, and a
 // change here reaches every app. The words LEFT / RIGHT stay in the text too,
-// so a hint never depends on colour alone.
+// so a hint never depends on colour alone - except in rimHints(), where the
+// label's position beside its key says which button.
 constexpr uint16_t COL_BTN_A = 0xED04;  // marigold   #EAA221 - LEFT button
 constexpr uint16_t COL_BTN_B = 0x8CDF;  // periwinkle #8F99FB - RIGHT button
 
@@ -84,6 +85,18 @@ void text(const char* s, int y, uint16_t color, const lgfx::IFont* font, uint8_t
 // ("LEFT DIMMER", "HOLD RIGHT = FORGET").
 void buttonHints(const char* left, const char* right, int y,
                  const lgfx::IFont* font = &fonts::Font2);
+
+// Button labels curved along the rim, each centred on the clock position of
+// its key: left label at RIM_LEFT_DEG, right at RIM_RIGHT_DEG (degrees
+// clockwise from 12 o'clock). The position says which button, so the labels
+// drop the words LEFT / RIGHT ("SAVE / HOLD UNDO"). nullptr or "" skips a side.
+// The glyph band is RIM_TEXT_R +/- ~8 px (Font2): inside the flash ring, and the
+// battery arc is at the bottom of the rim, away from both labels.
+constexpr float RIM_LEFT_DEG  = -38.0f;   // next to the left key, a little past 11 o'clock
+constexpr float RIM_RIGHT_DEG =  38.0f;   // mirror of the left: the keys are symmetric about 12
+constexpr int   RIM_TEXT_R    = R - 26;   // glyph centre line, 207; FLASH_R0 is R - 14
+void rimHints(const char* left, const char* right,
+              const lgfx::IFont* font = &fonts::Font2);
 
 // Big 7-segment numerals (digits, colon, period and minus only).
 void bigNumber(const char* s, int y, uint16_t color, uint8_t size = 3);
