@@ -279,6 +279,20 @@ on 2026-12-12, and the device copies the camera's time (fix the camera clock via
 The serial-based adoption below stays: an address change is still possible (Reset Connections
 causes one), and the name fallback cannot catch it when the advert carries no name.
 
+**2026-12-20, at a game (`/ble.log` boots 32-36), and the restart matters.** Camera switched off,
+battery swapped, device restarted: two completed scans heard 0 GoPros among 222 and 232 devices.
+The user toggled Wireless Connections with the camera running and it **did not help**. Turning it
+Off, power-cycling the camera, then turning it On did (order from the user's recollection): the
+next press connected direct, same address, existing bond, 251 ms. So the field fix is **Off,
+restart the camera, On**. The help screen had not appeared, because the silent-attempt count was in
+RAM and the device was restarted between attempts; it is now kept in NVS (`gopro/silent`).
+
+**2026-12-22, reproduced on the bench and fixed with those steps.** After a battery pull the menu
+said On, while the device and a PC scan (bleak, 24 devices) both heard no GoPro. Off, power-cycle,
+On, wait, press: linked on the first press, same address and bond. The camera clock was wrong again
+(it read 2026-12-20 12:15 at 2026-12-22 17:40), so check the camera's date after a battery pull. The
+help screen was seen on the device; the count surviving a device restart is **not yet tested**.
+
 ### Adopting a camera at a new address (2026-12-12)
 
 On a button press, if the saved camera is not heard but another GoPro is, `gopro.cpp` connects to

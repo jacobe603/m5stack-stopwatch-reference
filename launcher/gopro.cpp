@@ -475,11 +475,25 @@ int           g_rejectedCount = 0;
 // Attempts in a row that heard no GoPro at all with a camera saved: not a
 // refusal, silence. Two in a row and the screen stops saying "is it on?" and
 // gives the fix that worked: after a battery pull the HERO11's radio stayed
-// off behind a menu saying Wireless Connections On (2026-12-12); toggling it
-// Off/On brought it back, pairing intact. Cleared by a good link.
+// off behind a menu saying Wireless Connections On (2026-12-12). Turning it
+// Off, restarting the camera and turning it On brought it back, pairing intact;
+// toggling without the restart did not (2026-12-20). Cleared by a good link.
+//
+// Kept in NVS ("silent"): on 2026-12-20 the user restarted the device between
+// attempts, so a RAM-only count never reached 2 and the fix never showed.
 int g_silentStreak = 0;
 int g_lastScanGopros = -1;   // GoPros heard by the last scan, -1 = no scan
 constexpr int SILENT_HINT = 2;
+
+void setSilentStreak(int n) {
+  if (n > SILENT_HINT) n = SILENT_HINT;   // only the threshold matters; spare the flash
+  if (n == g_silentStreak) return;
+  g_silentStreak = n;
+  Preferences p;
+  p.begin("gopro", false);
+  p.putUChar("silent", (uint8_t)n);
+  p.end();
+}
 
 bool isRejected(const NimBLEAddress& a) {
   for (int i = 0; i < g_rejectedCount; i++) if (g_rejected[i] == a) return true;
@@ -504,6 +518,7 @@ void loadPeer() {
   const uint8_t t = p.getUChar("type", 0);
   const String n = p.getString("name", "");
   const String s = p.getString("serial", "");
+  g_silentStreak = p.getUChar("silent", 0);
   p.end();
   snprintf(g_savedSerial, sizeof(g_savedSerial), "%s", s.c_str());
   if (a.length() != 17) return;   // "aa:bb:cc:dd:ee:ff"
@@ -1275,7 +1290,7 @@ bool secureAndDiscover() {
 
   g_needsPairing  = false;
   g_refusedStreak = 0;
-  g_silentStreak  = 0;
+  setSilentStreak(0);
   g_restoreArmed  = false;
   g_restoreUsed   = false;
   bool changed = !g_havePeerAddr || !(peer == g_peerAddr);
@@ -1537,10 +1552,10 @@ void connectTask(void*) {
     // refused streak never moves for this (2026-12-05: four empty scans, the
     // screen kept saying "is it on?"), so count it separately.
     if (g_havePeerAddr && !seen && g_lastScanGopros == 0) {
-      g_silentStreak++;
+      setSilentStreak(g_silentStreak + 1);
       if (g_silentStreak >= SILENT_HINT) setError("camera not heard - see screen");
     } else {
-      g_silentStreak = 0;
+      setSilentStreak(0);
     }
     linkLog("attempt %lu FAILED in %lus: %s (camera seen=%d, refused streak %d)",
          (unsigned long)g_attempt, (unsigned long)((millis() - t0) / 1000), g_error,
@@ -1677,7 +1692,11 @@ void serialInfo() {
 
 bool hasSavedCamera() { return g_havePeerAddr; }
 bool needsPairing()   { return g_needsPairing; }
-bool cameraSilent()   { return g_silentStreak >= SILENT_HINT && g_state != READY; }
+// The count survives a restart, so also require that the latest attempt of THIS
+// power-on heard nothing: a fresh boot first says "turn the camera on".
+bool cameraSilent()   {
+  return g_silentStreak >= SILENT_HINT && g_lastScanGopros == 0 && g_state != READY;
+}
 uint32_t bootNumber()  { return g_boot; }
 
 void end() {
