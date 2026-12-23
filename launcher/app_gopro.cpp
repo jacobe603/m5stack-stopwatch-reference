@@ -200,6 +200,18 @@ void draw() {
         }
         break;
     }
+  } else if (gopro::swapWaitSeconds() > 0) {
+    // The camera just switched off. Pulling the battery now is what leaves its
+    // Bluetooth dead after the swap (see g_camOffAt in gopro.cpp).
+    char s[8];
+    snprintf(s, sizeof(s), "%d", gopro::swapWaitSeconds());
+    help(0, "don't pull the battery yet", ui::COL_WARN);
+    ui::text(s, 262, ui::COL_WARN, &fonts::Font4, 2);
+    showCounts = false;
+  } else if (gopro::swapWaitSeconds() == 0) {
+    help(0, "OK to swap the battery", ui::COL_SAVE);
+    help(1, "then camera on, and press");
+    showCounts = shots::saves() + shots::goals() > 0;   // the game so far
   } else if (gopro::needsPairing()) {
     // The camera refused our key; retrying as-is will never work. Pairing
     // mode, NOT Reset Connections (that also unpairs the phone).
@@ -213,13 +225,13 @@ void draw() {
     // Two attempts heard no GoPro at all. Reproduced 2026-12-12: after a
     // battery pull the HERO11's Bluetooth stays OFF while its menu still says
     // Wireless Connections On - silent even in pairing mode, to the PC as
-    // well. Off, restart the camera, On brought it back at the same address
-    // with the pairing intact; toggling WITHOUT the restart did not work
+    // well. A plain restart, menu untouched, brought it back with the pairing
+    // intact (2026-12-23, 2 of 2); toggling WITHOUT a restart did not
     // (2026-12-20). Not Forget, not a re-pair.
     help(0, "not heard - on camera:", ui::COL_WARN);
-    help(1, "Wireless Connections OFF");
-    help(2, "restart the camera");
-    help(3, "Wireless ON, then press");
+    help(1, "power off, wait 10 s,");
+    help(2, "power on, wait 30 s,");
+    help(3, "then press a button");
     showCounts = false;
   } else if (gopro::hasSavedCamera() && !gopro::autoReconnectEnabled() &&
              st != gopro::SCANNING && st != gopro::CONNECTING && st != gopro::SECURING) {

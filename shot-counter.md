@@ -553,7 +553,7 @@ ways to get there:
    on 2026-12-05 it came back at a new address after a recovery on the camera. **Built 2026-12-12:**
    a button press adopts a GoPro at a new address if its full serial matches (`ble.md`, "Adopting a
    camera at a new address"). A battery pull alone keeps the address but can leave the camera's
-   Bluetooth off: the fix is Wireless Connections Off/On (`ble.md`).
+   Bluetooth off: the fix is a camera restart (`ble.md`).
 6. **Retry faster after a drop.** `RECONNECT_INTERVAL_MS` is 20 s, so shots during that gap go
    untagged. Back off instead: about 2 s, 5 s, then 20 s.
 7. **Check for a "pairing finished" message — UNVERIFIED.** Open GoPro may define a pairing-finish

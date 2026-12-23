@@ -155,6 +155,7 @@ constexpr uint8_t STATUS_OVERHEATING = 6;     // 1 byte, 0/1
 constexpr uint8_t STATUS_STORAGE     = 33;    // PRIMARY_STORAGE: 0 OK, 1 full, 2 removed,
                                               // 3 format error, 4 busy, 8 swapped
 constexpr uint8_t STATUS_VIDEO_LEFT  = 35;    // REMAINING_VIDEO_TIME: 4 bytes, seconds
+constexpr uint8_t STATUS_ENC_SECONDS = 13;    // ENCODING_DURATION: 4 bytes, s into this recording
 constexpr uint8_t STATUS_BATTERY     = 70;    // INTERNAL_BATTERY_PERCENTAGE: 1 byte
 constexpr uint8_t STATUS_COLD        = 85;    // 1 byte, 0/1
 
@@ -174,10 +175,17 @@ const uint8_t TLV_REG_STATUSES[] = {
 
 // 35 is registered but was never seen PUSHED during a five-minute recording on
 // the HERO11 (2026-11-20), so it is also asked for on a timer. Cheap: a
-// two-byte write and a nine-byte answer.
+// few bytes each way.
+//
+// And while recording the ANSWER does not move either: it read 1h32m for the
+// whole of a watched stretch of recording (2026-12-23), so the screen never
+// counted down and the 20 / 5 minute alerts could not fire. So 13 is asked for
+// with it, and effVideo() subtracts the recorded time. 13 comes first, so it is
+// fresh when 35 is handled.
 constexpr uint8_t QUERY_GET_STATUS = 0x13;    // QueryCmdId.GET_STATUS_VAL
-const uint8_t TLV_GET_VIDEO_LEFT[] = { 0x02, QUERY_GET_STATUS, STATUS_VIDEO_LEFT };
+const uint8_t TLV_GET_VIDEO_LEFT[] = { 0x03, QUERY_GET_STATUS, STATUS_ENC_SECONDS, STATUS_VIDEO_LEFT };
 constexpr uint32_t VIDEO_LEFT_POLL_MS = 30000;
+constexpr uint32_t VIDEO_LEFT_SOON_MS = 3000;   // after a start, a stop or a new link
 
 // Alert thresholds. Two steps each: the first is "plan for it at the next
 // stoppage", the second is "it is about to stop". A level fires once on the way
@@ -262,7 +270,9 @@ volatile int32_t g_videoS   = -1;
 volatile int16_t g_storage  = -1;
 volatile int8_t  g_hot      = -1;
 volatile int8_t  g_cold     = -1;
-uint32_t         g_lastVideoPoll = 0;
+volatile int32_t g_encS     = 0;    // status 13: seconds into this recording
+volatile int32_t g_encBase  = 0;    // g_encS when 35 last changed mid-recording
+volatile uint32_t g_lastVideoPoll = 0;
 
 // What the rest of the device should believe, as opposed to the raw values.
 // Seen on the HERO11 on 2026-11-20: for a moment after the camera powers on,
@@ -287,12 +297,18 @@ int32_t effVideo() {
   if (g_storage != 0) return -1;
   const int32_t v = g_videoS;
   if (v == 0 && millis() - g_linkUpAt < VIDEO_SETTLE_MS) return -1;
-  return v;
+  if (v <= 0 || g_rec != REC_ACTIVE) return v;
+  // Recording: 35 is frozen, so count it down by the time recorded since it
+  // was last true (see TLV_GET_VIDEO_LEFT).
+  const int32_t used = g_encS - g_encBase;
+  return used <= 0 ? v : (used >= v ? 0 : v - used);
 }
 
 void resetHealth() {
   g_batt = -1;
   g_videoS = -1;
+  g_encS = 0;
+  g_encBase = 0;
   g_storage = -1;
   g_hot = -1;
   g_cold = -1;
@@ -433,6 +449,15 @@ uint32_t g_lastKeepAlive = 0;
 // an explicit disconnect - otherwise "disconnect" would immediately undo itself.
 volatile bool g_autoReconnect = false;
 volatile bool g_linkLost      = false;
+
+// When the camera last switched itself off (0x213), 0 = not since the last
+// connect. Its screen goes dark long before it is safe to pull the battery:
+// on 2026-12-23, after recording to a card, a pull 2 s and 5 s after power-off
+// left its Bluetooth silent until a restart, and a pull after 37 s did not
+// (ble.md). So the device counts the wait down and buzzes when it is over.
+volatile uint32_t g_camOffAt = 0;
+bool g_swapReadySaid = false;
+constexpr uint32_t SWAP_WAIT_MS = 30000;
 uint32_t      g_lastAttempt   = 0;
 constexpr uint32_t RECONNECT_INTERVAL_MS = 20000;
 
@@ -717,7 +742,9 @@ class ClientCB : public NimBLEClientCallbacks {
         // (battery, heat) ends the link the same way, and that must be felt.
         // Out of range / battery pulled (0x208) is unaffected and retries.
         g_autoReconnect = false;
-        setError("camera turned off - press to connect");
+        g_swapReadySaid = false;
+        g_camOffAt = millis() | 1;   // never 0
+        setError("camera turned off");
         linkLog("camera ended the link: auto-reconnect off until a button press");
       } else {
         snprintf(g_error, sizeof(g_error), "link dropped (0x%X)", reason);
@@ -915,10 +942,22 @@ void applyStatus(uint8_t id, const uint8_t* v, uint8_t vlen) {
   switch (id) {
     case STATUS_ENCODING: {
       const Rec r = x ? REC_ACTIVE : REC_STOPPED;
-      if (r != g_rec) linkLog("camera %s", r == REC_ACTIVE ? "RECORDING" : "not recording");
+      if (r != g_rec) {
+        linkLog("camera %s", r == REC_ACTIVE ? "RECORDING" : "not recording");
+        // On a stop, keep the counted-down figure until the camera gives a
+        // fresh one, or the screen would jump back up to the old value.
+        const int32_t left = effVideo();
+        if (r == REC_STOPPED && g_rec == REC_ACTIVE && left >= 0) g_videoS = left;
+        g_encS = 0;
+        g_encBase = 0;
+        g_lastVideoPoll = millis() - VIDEO_LEFT_POLL_MS + VIDEO_LEFT_SOON_MS;
+      }
       g_rec = r;
       return;
     }
+    case STATUS_ENC_SECONDS:
+      if (g_rec == REC_ACTIVE && x < 0x7FFFFFFF) g_encS = (int32_t)x;
+      return;
     case STATUS_BATTERY:
       before = g_batt;
       g_batt = (x > 100) ? -1 : (int16_t)x;
@@ -930,6 +969,8 @@ void applyStatus(uint8_t id, const uint8_t* v, uint8_t vlen) {
       before = g_videoS;
       g_videoS = (x >= 0x7FFFFFFF) ? -1 : (int32_t)x;
       after = g_videoS;
+      // Should the camera ever refresh it mid-recording, count from there.
+      if (before >= 0 && after != before && g_rec == REC_ACTIVE) g_encBase = g_encS;
       break;
     case STATUS_STORAGE:
       before = g_storage; g_storage = (int16_t)(x & 0x7FFF); after = g_storage;
@@ -1720,6 +1761,7 @@ void connect() {
   if (!g_stackUp || g_taskBusy) return;
   if (g_state == READY) return;
   g_attemptByUser = true;
+  g_camOffAt = 0;             // reconnecting wakes the camera: no wait left to show
   g_lastAttempt = millis();   // the next auto retry counts from this one
   xTaskCreate(connectTask, "gopro", 8192, nullptr, 4, nullptr);
 }
@@ -1759,6 +1801,21 @@ void forgetBonds() {
 }
 
 bool autoReconnectEnabled() { return g_autoReconnect; }
+
+int swapWaitSeconds() {
+  const uint32_t off = g_camOffAt;
+  if (!off) return -1;
+  const uint32_t gone = millis() - off;
+  // Signed: `off` is rounded up to odd, so it can be 1 ms ahead of millis().
+  if ((int32_t)gone < 0) return SWAP_WAIT_MS / 1000;
+  return gone >= SWAP_WAIT_MS ? 0 : (int)((SWAP_WAIT_MS - gone + 999) / 1000);
+}
+
+bool takeSwapReadyEvent() {
+  if (g_swapReadySaid || swapWaitSeconds() != 0) return false;
+  g_swapReadySaid = true;
+  return true;
+}
 
 bool takeLinkLostEvent() {
   if (!g_linkLost) return false;
@@ -1930,6 +1987,10 @@ void service() {
     if (now - g_lastVideoPoll >= VIDEO_LEFT_POLL_MS) {
       g_lastVideoPoll = now;
       write(g_chrQuery, TLV_GET_VIDEO_LEFT, sizeof(TLV_GET_VIDEO_LEFT));
+      if (g_rec == REC_ACTIVE) {   // the previous answer; serial only
+        Serial.printf("[gopro] video left: camera says %ld s, %ld s recorded -> %ld s\n",
+                      (long)g_videoS, (long)g_encS, (long)effVideo());
+      }
     }
     if (now - g_lastKeepAlive < KEEPALIVE_INTERVAL_MS) return;
     g_lastKeepAlive = now;

@@ -216,7 +216,9 @@ What the camera **pushes** (from a probe that registered every status, then reco
 
 - **70** only when it changes - about 1% per 3 minutes while recording.
 - **35 was never pushed** during a 5-minute recording, so `gopro.cpp` also asks for it every 30 s
-  (`02 13 23`). Registering it still delivers the first value at connect.
+  (`03 13 0D 23`). Registering it still delivers the first value at connect. **The answer is frozen
+  while recording too** (2026-12-23), so 13 is asked for with it and subtracted; before that the
+  20 / 5 minute alerts could not fire mid-recording.
 - **10 (ENCODING)** and **8 (BUSY)** immediately on start and stop.
 - **13, 14 and 54 once a second while recording.** Not registered by the app for that reason.
 - **58 on every HiLight, in the same second as the command ack**, and it **resets to 0 when the
@@ -292,6 +294,25 @@ said On, while the device and a PC scan (bleak, 24 devices) both heard no GoPro.
 On, wait, press: linked on the first press, same address and bond. The camera clock was wrong again
 (it read 2026-12-20 12:15 at 2026-12-22 17:40), so check the camera's date after a battery pull. The
 help screen was seen on the device; the count surviving a device restart is **not yet tested**.
+
+**2026-12-23, likely cause and a simpler fix (watch log plus a PC scan running throughout).** After
+power-off the camera goes on advertising with the awake bit clear, so the PC shows how long the
+battery stayed in:
+
+| Swap | Power-off to battery out | Camera heard afterwards |
+|---|---|---|
+| Card in, after an 11 min recording | ~2 s | **No** |
+| Card in, after a 3 min recording | ~5 s | **No** |
+| Card in, after a 1 min recording | ~37 s | Yes, linked in 0.7 s |
+| No card, no recording (2 timed) | ~3-4 s | Yes |
+
+So the likely trigger is pulling the battery while the camera is still finishing after a recording.
+One good long-wait swap is not proof, and the 2026-12-12 bench failure had no recording just before
+it. In the failed state the camera was slow to power off, and a **plain restart with the wireless
+menu untouched** brought it back both times. **Field routine: power off, wait 30 s, swap; if it is
+not heard, restart the camera.** The device counts the 30 s down after a 0x213 and buzzes at the
+end (`gopro::swapWaitSeconds()`). bleak on Windows reports a vanished device once more with
+rssi -127 a minute later: that is not an advert.
 
 ### Adopting a camera at a new address (2026-12-12)
 

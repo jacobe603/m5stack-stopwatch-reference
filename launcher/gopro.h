@@ -64,11 +64,17 @@ bool hasSavedCamera();
 bool needsPairing();
 
 // True after 2 attempts in a row that heard NO GoPro at all, with a camera
-// saved. Reproduced 2026-12-12: after a battery pull the HERO11's Bluetooth
-// stays off while its menu says Wireless Connections On; toggling it Off/On
-// and restarting the camera fixes it, pairing intact. Different advice from
-// needsPairing(). Cleared on success.
+// saved. After a battery pull the HERO11's Bluetooth can stay off while its menu
+// says Wireless Connections On; restarting the camera fixes it, pairing intact
+// (2026-12-23, 2 of 2). Different advice from needsPairing(). Cleared on success.
 bool cameraSilent();
+
+// Battery-swap wait, started when the camera switches itself off. Seconds left
+// before the battery may come out, 0 = safe now, -1 = nothing to say (the camera
+// has not switched off since the last connect). See g_camOffAt in gopro.cpp.
+int swapWaitSeconds();
+// One-shot: true once when that wait ends. The launcher buzzes it in any app.
+bool takeSwapReadyEvent();
 
 // --- Link log ---------------------------------------------------------------
 // Everything the link does, appended to /ble.log on FFat so a failure at the
